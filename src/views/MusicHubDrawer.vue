@@ -60,6 +60,7 @@ const state = useViewState<HubViewState & JsonObject>()
 const loadHubState = useAction<{
   activeTab?: 'library' | 'report' | 'explore' | 'settings'
   resetExplore?: boolean
+  ensureLibraryRead?: boolean
 }>('hub.state')
 const refreshReportAction = useAction('hub.refreshReport')
 const loadProfileCardAction = useAction<{ cardId?: string; clear?: boolean }>('hub.loadProfileCard')
@@ -169,10 +170,20 @@ const activeChartBars = computed(() => {
   const rep = state.value?.listeningReport
   if (!rep) return []
   if (rep.durationChart?.length > 1) {
-    return rep.durationChart.map((b) => ({ label: b.label, value: b.value, unit: '分钟' }))
+    return rep.durationChart.map((b) => ({
+      label: b.label,
+      value: b.value,
+      seconds: b.seconds,
+      unit: '分钟',
+    }))
   }
   if (rep.monthlyChart?.length > 1) {
-    return rep.monthlyChart.map((b) => ({ label: b.label, value: b.value, unit: '首' }))
+    return rep.monthlyChart.map((b) => ({
+      label: b.label,
+      value: b.value,
+      seconds: undefined,
+      unit: '首',
+    }))
   }
   return []
 })
@@ -193,13 +204,58 @@ function formatDurationSeconds(totalSeconds: number): string {
   return remMins > 0 ? `${hours} 小时 ${remMins} 分` : `${hours} 小时`
 }
 
+function getTodayChinaYmd(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .format(new Date())
+      .replace(/-/g, '')
+  } catch {
+    const d = new Date()
+    const m = String(d.getMonth() + 1).padStart(2, '0')
+    const day = String(d.getDate()).padStart(2, '0')
+    return `${d.getFullYear()}${m}${day}`
+  }
+}
+
+function formatReportDateShort(ymd?: string): string {
+  const clean = String(ymd || '').trim()
+  if (/^\d{8}$/.test(clean)) {
+    const m = Number.parseInt(clean.slice(4, 6), 10)
+    const d = Number.parseInt(clean.slice(6, 8), 10)
+    if (m > 0 && d > 0) return `${m}/${d}`
+  }
+  return clean
+}
+
 const todayListenDisplay = computed(() => {
   const rep = state.value?.listeningReport
-  const baseSecs =
-    (rep?.todayListenSeconds || 0) > 0
-      ? rep!.todayListenSeconds
-      : (rep?.reportListenMinutes || 0) * 60
-  return formatDurationSeconds(baseSecs)
+  if (!rep) return '0 分钟'
+  if ((rep.todayListenSeconds || 0) > 0) {
+    return formatDurationSeconds(rep.todayListenSeconds)
+  }
+  if (
+    rep.reportDate &&
+    rep.reportDate === getTodayChinaYmd() &&
+    (rep.reportListenSeconds || 0) > 0
+  ) {
+    return formatDurationSeconds(rep.reportListenSeconds!)
+  }
+  return '0 分钟'
+})
+
+const lastReportDaySummary = computed(() => {
+  const rep = state.value?.listeningReport
+  if (!rep || (rep.todayListenSeconds || 0) > 0) return ''
+  if (!rep.reportListenSeconds || rep.reportDate === getTodayChinaYmd()) return ''
+  const dateLabel = formatReportDateShort(rep.reportDate)
+  return dateLabel
+    ? `最近报告 (${dateLabel}) ${formatDurationSeconds(rep.reportListenSeconds)}`
+    : `最近报告 ${formatDurationSeconds(rep.reportListenSeconds)}`
 })
 
 async function ensureReportLoaded(force = false) {
@@ -393,12 +449,28 @@ function openQqPlaylistInHost(pl: QqPlaylistSummary) {
   })
 }
 
-function openPushModalDialog() {
-  const locals = state.value?.localPlaylists || []
-  if (!selectedLocalId.value && locals.length > 0) {
+async function openPushModalDialog() {
+  showPushModal.value = true
+  let locals = state.value?.localPlaylists || []
+  if (!locals.length || locals.every((p) => !p.trackCount)) {
+    try {
+      const refreshed: any = await loadHubState({
+        activeTab: currentTab.value,
+        ensureLibraryRead: true,
+      })
+      if (Array.isArray(refreshed?.localPlaylists)) {
+        locals = refreshed.localPlaylists
+      }
+    } catch {
+      // Optional library.read permission may be declined
+    }
+  }
+  if (
+    (!selectedLocalId.value || !locals.some((p) => p.id === selectedLocalId.value)) &&
+    locals.length > 0
+  ) {
     selectedLocalId.value = locals[0].id
   }
-  showPushModal.value = true
 }
 
 async function handleConfirmSyncLikes() {
@@ -1145,6 +1217,10 @@ onMounted(async () => {
                   <template v-if="state.listeningReport?.totalDays">
                     累计活跃 {{ state.listeningReport.totalDays }} 天 · 连续
                     {{ state.listeningReport.consecutiveDays }} 天
+                    <template v-if="lastReportDaySummary"> · {{ lastReportDaySummary }}</template>
+                  </template>
+                  <template v-else-if="lastReportDaySummary">
+                    {{ lastReportDaySummary }}
                   </template>
                   <template v-else-if="state.listeningReport?.overviewListenCount">
                     近期累计聆听 {{ state.listeningReport.overviewListenCount }} 首
@@ -1232,7 +1308,11 @@ onMounted(async () => {
                   v-for="bar in activeChartBars"
                   :key="bar.label"
                   class="am-replay-bar-col"
-                  :title="`${bar.label}: ${bar.value} ${bar.unit}`"
+                  :title="
+                    bar.seconds
+                      ? `${bar.label}: ${formatDurationSeconds(bar.seconds)} (${bar.value} ${bar.unit})`
+                      : `${bar.label}: ${bar.value} ${bar.unit}`
+                  "
                 >
                   <span class="am-replay-bar-num">{{ bar.value }}</span>
                   <div class="am-replay-bar-track">

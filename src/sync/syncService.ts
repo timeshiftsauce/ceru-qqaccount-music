@@ -149,9 +149,9 @@ export class QqSyncService {
         methods: [] as string[],
       }))
       const hasModernFavorites =
-        favCap.available &&
+        Boolean(favCap?.available) &&
         (!favCap.methods ||
-          (['list', 'add', 'remove'].every((m) => favCap.methods!.includes(m))))
+          ['list', 'add', 'remove'].every((m) => favCap.methods!.includes(m)))
 
       const readCall = { permissionKey: PERMISSION_KEYS.LIBRARY_READ, operation }
       const writeCall = { permissionKey: PERMISSION_KEYS.LIBRARY_WRITE, operation }
@@ -159,7 +159,8 @@ export class QqSyncService {
       if (hasModernFavorites && this.ctx.favorites) {
         const localTxTracks: ContentEntity[] = []
         const localTxIds = new Set<string>()
-        let cursor: string | undefined
+        // Pass '' instead of undefined on page 1 so JSON/IPC array serialization never turns `[undefined, call]` into `[null, call]`.
+        let cursor = ''
         for (let guard = 0; guard < 100; guard++) {
           const page = await this.ctx.favorites.list(cursor, readCall)
           for (const item of page.items || []) {
@@ -274,34 +275,92 @@ export class QqSyncService {
 
   async listCeruPlaylists(
     operation: OperationContext,
+    options?: { interactive?: boolean },
   ): Promise<{ id: string; name: string; trackCount: number; location: 'local' | 'cloud' }[]> {
     const granted = await this.client.ensurePermission(
       PERMISSION_KEYS.LIBRARY_READ,
       operation,
-      false,
+      Boolean(options?.interactive),
     )
     if (!granted || !this.ctx.library?.playlists) return []
 
-    const out: { id: string; name: string; trackCount: number; location: 'local' | 'cloud' }[] = []
-    let cursor: string | undefined
-    for (let guard = 0; guard < 20; guard++) {
-      const page = await this.ctx.library.playlists.list({
-        cursor,
-        permissionKey: PERMISSION_KEYS.LIBRARY_READ,
-        operation,
-      })
-      for (const item of page.items || []) {
-        out.push({
-          id: item.ref.id,
-          name: item.name,
-          trackCount: Number(item.trackCount || 0),
-          location: item.ref.location === 'cloud' ? 'cloud' : 'local',
+    const entries: {
+      id: string
+      name: string
+      trackCount: number
+      hasExplicitCount: boolean
+      location: 'local' | 'cloud'
+    }[] = []
+    const seenKeys = new Set<string>()
+
+    const collectLocation = async (location: 'local' | 'cloud') => {
+      let cursor: string | undefined
+      for (let guard = 0; guard < 20; guard++) {
+        const page = await this.ctx.library.playlists.list({
+          location,
+          ...(cursor ? { cursor } : {}),
+          permissionKey: PERMISSION_KEYS.LIBRARY_READ,
+          operation,
         })
+        for (const item of page.items || []) {
+          const loc: 'local' | 'cloud' = item.ref.location === 'cloud' ? 'cloud' : 'local'
+          const key = `${loc}:${item.ref.id}`
+          if (seenKeys.has(key)) continue
+          seenKeys.add(key)
+          const hasExplicitCount =
+            typeof item.trackCount === 'number' && Number.isFinite(item.trackCount)
+          entries.push({
+            id: item.ref.id,
+            name: item.name,
+            trackCount: hasExplicitCount ? Math.max(0, Math.floor(item.trackCount!)) : 0,
+            hasExplicitCount,
+            location: loc,
+          })
+        }
+        if (!page.nextCursor || page.nextCursor === cursor) break
+        cursor = page.nextCursor
       }
-      if (!page.nextCursor || page.nextCursor === cursor) break
-      cursor = page.nextCursor
     }
-    return out
+
+    await collectLocation('local')
+    await collectLocation('cloud').catch(() => {})
+
+    // CeruMusic's `songListAPI.getAll()` returns `SongList` rows without `songCount`, so `item.trackCount`
+    // is omitted in `library.playlists.list`. Probe `getTracks(cursor='0', limit=1)` to read `totalEstimate`!
+    const missingCountEntries = entries.filter((e) => !e.hasExplicitCount)
+    const CONCURRENCY = 6
+    for (let i = 0; i < missingCountEntries.length; i += CONCURRENCY) {
+      const batch = missingCountEntries.slice(i, i + CONCURRENCY)
+      await Promise.all(
+        batch.map(async (entry) => {
+          try {
+            const probe = await this.ctx.library.playlists.getTracks({
+              target: { id: entry.id, location: entry.location },
+              cursor: '0',
+              limit: 1,
+              permissionKey: PERMISSION_KEYS.LIBRARY_READ,
+              operation,
+            })
+            const total =
+              typeof probe?.totalEstimate === 'number' && Number.isFinite(probe.totalEstimate)
+                ? probe.totalEstimate
+                : Array.isArray(probe?.items)
+                  ? probe.items.length
+                  : 0
+            entry.trackCount = Math.max(0, Math.floor(total))
+          } catch {
+            // Keep 0 if unreadable
+          }
+        }),
+      )
+    }
+
+    return entries.map(({ id, name, trackCount, location }) => ({
+      id,
+      name,
+      trackCount,
+      location,
+    }))
   }
 
   async readAllCeruPlaylistTracks(
@@ -314,7 +373,7 @@ export class QqSyncService {
     for (let guard = 0; guard < 100; guard++) {
       const page = await this.ctx.library.playlists.getTracks({
         target,
-        cursor,
+        ...(cursor ? { cursor } : {}),
         limit: 100,
         permissionKey: PERMISSION_KEYS.LIBRARY_READ,
         operation,

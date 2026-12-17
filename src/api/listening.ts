@@ -482,20 +482,33 @@ export class QqListeningService {
     const profileData = profileRes.status === 'fulfilled' ? profileRes.value : null
     const recentData = recentRes.status === 'fulfilled' ? recentRes.value : null
 
-    const todayListenSeconds = Math.max(0, Number(powerData?.todayLT ?? 0) || 0)
+    const todayListenSeconds = Math.min(
+      MAX_PLAY_REPORT_SECONDS,
+      Math.max(0, Math.round(Number(powerData?.todayLT ?? 0) || 0)),
+    )
     const powerInfo = powerData?.powerInfo || {}
     const levelName = String(powerInfo.name || (powerInfo.level ? `S${powerInfo.level}` : '')).trim()
     const levelValue = Number(powerInfo.value ?? powerInfo.currentValue ?? 0) || 0
     const nextLevelValue = Number(powerInfo.nextValue ?? 0) || 0
     const medalCount = Number(powerData?.medalNum ?? 0) || 0
 
-    const reportListenMinutes =
+    // Note: QQ Music's `ListenReportSvr.GetListenReportHome` returns daily durations in SECONDS
+    // inside both `listenTime.listenTimeMin` and `listenTime.durationchart[i].value` (e.g. 7012 = 1h56m52s).
+    const reportDate = String(homeData?.reportDate || '').trim()
+    const reportListenSeconds =
       homeData?.listenTime?.enable !== false
-        ? Math.max(0, Number(homeData?.listenTime?.listenTimeMin ?? 0) || 0)
+        ? Math.min(
+            MAX_PLAY_REPORT_SECONDS,
+            Math.max(0, Math.round(Number(homeData?.listenTime?.listenTimeMin ?? 0) || 0)),
+          )
+        : 0
+    const reportListenMinutes =
+      reportListenSeconds > 0
+        ? Math.min(1440, Math.max(1, Math.round(reportListenSeconds / 60)))
         : 0
     const overviewListenSeconds = Math.max(
       0,
-      Number(overviewData?.listenTime?.listenTimeSec ?? 0) || 0,
+      Math.round(Number(overviewData?.listenTime?.listenTimeSec ?? 0) || 0),
     )
     const overviewListenCount = Math.max(
       0,
@@ -535,10 +548,19 @@ export class QqListeningService {
       homeData?.listenTime?.durationchart,
     )
       ? homeData.listenTime.durationchart
-          .map((row: any) => ({
-            label: String(row?.date || row?.label || '').trim(),
-            value: Math.max(0, Number(row?.value ?? 0) || 0),
-          }))
+          .map((row: any) => {
+            const rawSeconds = Math.min(
+              MAX_PLAY_REPORT_SECONDS,
+              Math.max(0, Math.round(Number(row?.value ?? 0) || 0)),
+            )
+            const minutes =
+              rawSeconds > 0 ? Math.min(1440, Math.max(1, Math.round(rawSeconds / 60))) : 0
+            return {
+              label: String(row?.date || row?.label || '').trim(),
+              value: minutes,
+              seconds: rawSeconds,
+            }
+          })
           .filter((item: QqListeningChartBar) => Boolean(item.label))
           .slice(-10)
       : []
@@ -607,6 +629,8 @@ export class QqListeningService {
       loaded: true,
       updatedAt: Date.now(),
       todayListenSeconds,
+      ...(reportDate ? { reportDate } : {}),
+      ...(reportListenSeconds > 0 ? { reportListenSeconds } : {}),
       reportListenMinutes,
       overviewListenSeconds,
       overviewListenCount,

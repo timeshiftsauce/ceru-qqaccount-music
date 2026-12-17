@@ -330,8 +330,11 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
     return null
   }
   services['library.playlists.list'] = async () => ({ items: [] })
+  if (options.serviceOverrides) {
+    Object.assign(services, options.serviceOverrides)
+  }
 
-  const dispatch = createDispatcher(services, {
+  const rawDispatch = createDispatcher(services, {
     pluginId: manifest.id,
     manifest,
     authorize: async (permissionKey, permission) => {
@@ -349,6 +352,14 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
       error: () => {},
     },
   })
+  const dispatch = options.simulateElectronJsonIpc
+    ? (method, payload, signal) =>
+        rawDispatch(
+          method,
+          payload === undefined ? payload : JSON.parse(JSON.stringify(payload)),
+          signal,
+        )
+    : rawDispatch
 
   let sandbox
   const core = await PluginCore.load(code, {
@@ -1265,4 +1276,216 @@ test('6. Listening Duration Scrobbling (stat6.y.qq.com gzip XML), Listening Repo
     await harness.dispose()
   }
 })
+
+test('7. Regression: ListenReportSvr 7012s Unit Conversion, JSON-IPC favorites.list Cursor & Missing Local Playlist trackCount Probe', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const observedFavoritesCursors = []
+  const observedGetTracksProbes = []
+
+  const syntheticSession = {
+    connectionId: 'conn-reg-1',
+    uin: '1008699',
+    encryptUin: 'oK6k7w**',
+    musickey: 'Q_H_L_SYNTHETIC_KEY_7012',
+    loginType: 2,
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 60,
+    keyExpiresIn: 259200,
+    nickname: '测试SVIP用户',
+    vipLevel: 'SVIP',
+    cookieOverridden: true,
+    updatedAt: Date.now(),
+  }
+
+  const syntheticSongRaw = {
+    id: 97773,
+    mid: '0039MnYb0qxYhV',
+    name: '晴天',
+    title: '晴天',
+    interval: 269,
+    singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+    album: { id: 8220, mid: '000MkMni19ClKG', name: '叶惠美' },
+  }
+
+  const harness = await createPluginHarness(
+    code,
+    {},
+    {
+      simulateElectronJsonIpc: true,
+      initialAccountConnection: { connectionId: 'conn-reg-1', expired: false },
+      initialStorage: [['tx.sessions.v1', { list: [syntheticSession] }]],
+      serviceOverrides: {
+        'services.capabilities.get': async (data) => {
+          const id = data?.id ?? data?.args?.[0]
+          if (id === 'favorites') {
+            return { id: 'favorites', available: true, methods: ['list', 'add', 'remove', 'contains', 'isLiked'] }
+          }
+          return { id: String(id || ''), available: false }
+        },
+        'services.favorites.list': async ({ args }) => {
+          observedFavoritesCursors.push(args[0])
+          return { items: [], totalEstimate: 0 }
+        },
+        'library.playlists.list': async (payload) => {
+          if (payload?.location === 'cloud') {
+            return { items: [], totalEstimate: 0 }
+          }
+          // Intentionally omit `trackCount`, mirroring CeruMusic 2.8.0 `songListAPI.getAll()`
+          return {
+            items: [
+              { ref: { id: 'local-pl-1', location: 'local' }, name: '2026热播金曲', writable: true },
+              { ref: { id: 'local-pl-2', location: 'local' }, name: '澜音我的喜欢', writable: true },
+            ],
+            totalEstimate: 2,
+          }
+        },
+        'library.playlists.getTracks': async (payload) => {
+          observedGetTracksProbes.push({
+            id: payload?.target?.id,
+            cursor: payload?.cursor,
+            limit: payload?.limit,
+          })
+          const counts = { 'local-pl-1': 99, 'local-pl-2': 7 }
+          const total = counts[payload?.target?.id] ?? 0
+          return {
+            items:
+              total > 0
+                ? [
+                    {
+                      ref: { kind: 'track', scope: 'provider', providerId: 'tx', id: '0039MnYb0qxYhV' },
+                      title: '晴天',
+                      capabilities: ['music.resolve@1'],
+                      metadata: { artists: ['周杰伦'] },
+                    },
+                  ]
+                : [],
+            totalEstimate: total,
+            ...(total > 1 ? { nextCursor: '1' } : {}),
+          }
+        },
+      },
+      httpHandler: async (req) => {
+        if (req.url.includes('u.y.qq.com/cgi-bin/music')) {
+          const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+          const mod = parsed?.req_0?.module
+          const method = parsed?.req_0?.method
+          if (mod === 'music.musicasset.PlaylistBaseRead' && method === 'GetPlaylistByUin') {
+            return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { v_playlist: [] } } } }
+          }
+          if (mod === 'music.musicasset.PlaylistFavRead' && method === 'GetPlaylistFavByUin') {
+            return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { v_playlist: [] } } } }
+          }
+          if (mod === 'music.srfDissInfo.DissInfo' && method === 'CgiGetDiss') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    dirinfo: { title: '我喜欢', songnum: 1 },
+                    total_song_num: 1,
+                    songlist: [syntheticSongRaw],
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.soundPower.SoundPowerSvr' && method === 'QueryLevelDetailPage') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    todayLT: 0,
+                    medalNum: 15,
+                    powerInfo: { level: 3, name: 'S3', value: 1710, nextValue: 2571 },
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.individuation.ListenReportSvr' && method === 'GetListenReportHome') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    reportDate: '20261213',
+                    userInfo: { nick: '测试SVIP用户' },
+                    consecutiveDays: 0,
+                    totalDays: 1246,
+                    musicAge: { enable: true, age: 20.9 },
+                    tasteDiversitys: { enable: true, score: 85 },
+                    listenTime: {
+                      enable: true,
+                      listenTimeMin: 7012,
+                      durationchart: [
+                        { date: '12/12', value: 0 },
+                        { date: '12/13', value: 7012 },
+                      ],
+                    },
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.individuation.ListenReportSvr' && method === 'GetOverview') {
+            return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: {} } } }
+          }
+          if (mod === 'music.individuation.UserMusicProfileSvr' && method === 'GetUserMusicProfileList') {
+            return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { rows: [] } } } }
+          }
+          if (mod === 'music.musichallSong.RecentPlayList' && method === 'GetRecentPlayList') {
+            return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { songlist: [] } } } }
+          }
+        }
+        return null
+      },
+    },
+  )
+
+  try {
+    // 1. Listening report 7012s unit conversion & separation of todayLT=0 from historical reportDate=20261213
+    const hub = await harness.core.invokeAction('hub.refreshReport', {})
+    const rep = hub.listeningReport
+    assert.equal(rep.todayListenSeconds, 0, 'todayLT=0 must remain 0 seconds for today')
+    assert.equal(rep.reportDate, '20261213')
+    assert.equal(rep.reportListenSeconds, 7012)
+    assert.equal(rep.reportListenMinutes, 117, '7012 seconds must convert to 117 minutes (never 7012 minutes)')
+    assert.equal(rep.durationChart[1].label, '12/13')
+    assert.equal(rep.durationChart[1].value, 117, 'Single day bar must be 117 minutes (<= 1440)')
+    assert.equal(rep.durationChart[1].seconds, 7012)
+
+    const aiRep = await harness.core.invokeAiTool('ai.listeningReport', { limit: 5 })
+    assert.equal(aiRep.todayListenMinutes, 0, 'AI tool todayListenMinutes must be 0 when todayLT=0')
+    assert.equal(aiRep.lastReportDate, '20261213')
+    assert.equal(aiRep.lastReportListenMinutes, 117)
+
+    // 2. Local playlist trackCount probe when host `library.playlists.list` omits `trackCount`
+    assert.equal(hub.localPlaylists.length, 2)
+    assert.deepEqual(
+      hub.localPlaylists.map((p) => ({ id: p.id, trackCount: p.trackCount })),
+      [
+        { id: 'local-pl-1', trackCount: 99 },
+        { id: 'local-pl-2', trackCount: 7 },
+      ],
+    )
+    assert.ok(observedGetTracksProbes.some((p) => p.id === 'local-pl-1' && p.limit === 1))
+
+    // 3. `library.syncFavorites` under JSON-IPC serialization (`[undefined]` -> `[null]`) must pass valid string cursor ''
+    const syncRes = await harness.core.invokeAction('library.syncFavorites', { removeStale: false })
+    assert.equal(observedFavoritesCursors[0], '', 'First favorites.list cursor must be empty string, never null')
+    assert.equal(syncRes.addedToLocal, 1)
+  } finally {
+    await harness.dispose()
+  }
+})
+
 

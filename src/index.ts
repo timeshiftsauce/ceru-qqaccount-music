@@ -279,7 +279,7 @@ export default definePlugin(async (ctx) => {
   async function refreshHubState(
     op: OperationContext,
     patch?: Partial<HubViewState>,
-    options?: { interactive?: boolean },
+    options?: { interactive?: boolean; ensureLibraryRead?: boolean },
   ): Promise<HubViewState> {
     const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
       session: null,
@@ -320,7 +320,9 @@ export default definePlugin(async (ctx) => {
         .catch(() => undefined)
     }
 
-    const localPlaylists = await syncService.listCeruPlaylists(op).catch(() => [])
+    const localPlaylists = await syncService
+      .listCeruPlaylists(op, { interactive: Boolean(options?.ensureLibraryRead) })
+      .catch(() => [])
 
     const vipLevel = authCtx.session?.vipLevel || 'FREE'
     const vipLabel =
@@ -1620,7 +1622,10 @@ export default definePlugin(async (ctx) => {
       patch.albumDetail = undefined
       patch.searchResults = undefined
     }
-    const st = await refreshHubState(op, patch, { interactive: true })
+    const st = await refreshHubState(op, patch, {
+      interactive: true,
+      ensureLibraryRead: Boolean(input?.ensureLibraryRead),
+    })
     return st as unknown as JsonValue
   })
 
@@ -1946,8 +1951,10 @@ export default definePlugin(async (ctx) => {
         providerId: PROVIDER_ID,
         scrobbleSyncEnabled: runtimeSettings.syncListeningHistory,
         scrobbleStatus: listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory),
-        todayListenMinutes: Math.round(report.todayListenSeconds / 60) || report.reportListenMinutes,
+        todayListenMinutes: Math.round(report.todayListenSeconds / 60),
         todayListenSeconds: report.todayListenSeconds,
+        lastReportDate: report.reportDate || null,
+        lastReportListenMinutes: report.reportListenMinutes,
         levelName: report.levelName || null,
         consecutiveDays: report.consecutiveDays,
         totalDays: report.totalDays,

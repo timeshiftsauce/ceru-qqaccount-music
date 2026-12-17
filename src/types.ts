@@ -23,6 +23,7 @@ export interface QqScrobbleStatus {
 export interface QqListeningChartBar {
   label: string
   value: number
+  seconds?: number
 }
 
 export interface QqListeningProfileCard {
@@ -41,6 +42,8 @@ export interface QqListeningReportState {
   loading?: boolean
   updatedAt: number
   todayListenSeconds: number
+  reportDate?: string
+  reportListenSeconds?: number
   reportListenMinutes: number
   overviewListenSeconds: number
   overviewListenCount: number
