@@ -1,0 +1,1268 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { gunzipSync, deflateSync } from 'node:zlib'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import { PluginCore } from '@shiqianjiang/ceru-plugin-core'
+import { NodePluginSandbox } from '@shiqianjiang/ceru-plugin-core/node'
+import { createDispatcher } from '@shiqianjiang/ceru-plugin-core/dispatch'
+import { CONTRACT } from '@shiqianjiang/ceru-plugin-core/contract'
+import { requestNetwork } from '@shiqianjiang/ceru-plugin-core/network'
+import { readArtifact } from '@shiqianjiang/ceru-plugin-issuer'
+import {
+  assertContentPage,
+  assertLyricsDocument,
+  assertNativeView,
+  assertResolveResult,
+} from '@shiqianjiang/ceru-plugin-sdk'
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const ARTIFACT_PATH = join(__dirname, '..', 'dist', 'plugin.js')
+
+// ============================================================================
+// Independent Reference TC-TEA & QMCv2 Encryptor for Roundtrip Stream Testing
+// ============================================================================
+
+const TEA_DELTA = 0x9e3779b9
+
+function makeSimpleKey106() {
+  const out = new Uint8Array(8)
+  for (let i = 0; i < 8; i++) {
+    const val = Math.tan(106 + i * 0.1)
+    out[i] = Math.trunc(Math.abs(val) * 100.0) & 0xff
+  }
+  return out
+}
+
+function teaEncryptBlock(block, key) {
+  const viewB = new DataView(block.buffer, block.byteOffset, 8)
+  const viewK = new DataView(key.buffer, key.byteOffset, 16)
+  let v0 = viewB.getUint32(0, false)
+  let v1 = viewB.getUint32(4, false)
+  const k0 = viewK.getUint32(0, false)
+  const k1 = viewK.getUint32(4, false)
+  const k2 = viewK.getUint32(8, false)
+  const k3 = viewK.getUint32(12, false)
+
+  let sum = 0
+  for (let i = 0; i < 16; i++) {
+    sum = (sum + TEA_DELTA) >>> 0
+    v0 = (v0 + ((((v1 << 4) + k0) >>> 0) ^ ((v1 + sum) >>> 0) ^ (((v1 >>> 5) + k1) >>> 0))) >>> 0
+    v1 = (v1 + ((((v0 << 4) + k2) >>> 0) ^ ((v0 + sum) >>> 0) ^ (((v0 >>> 5) + k3) >>> 0))) >>> 0
+  }
+
+  const out = new Uint8Array(8)
+  const outV = new DataView(out.buffer)
+  outV.setUint32(0, v0, false)
+  outV.setUint32(4, v1, false)
+  return out
+}
+
+/**
+ * Exact inverse of Tencent OI-Symmetry2 / TC-TEA (`PadLen|Padding|Salt(2)|Body|Zero(7)`):
+ *   D_0 = P_0,  C_0 = E(D_0)
+ *   D_i = P_i ^ C_{i-1},  C_i = E(D_i) ^ D_{i-1}
+ */
+function tcTeaEncrypt(plain, key16) {
+  const rem = (1 + 2 + plain.length + 7) % 8
+  const padLen = rem === 0 ? 0 : 8 - rem
+  const total = 1 + padLen + 2 + plain.length + 7
+  const buf = new Uint8Array(total)
+  buf[0] = 0x50 | (padLen & 0x07)
+  for (let i = 0; i < padLen + 2; i++) buf[1 + i] = (i * 37 + 19) & 0xff
+  buf.set(plain, 1 + padLen + 2)
+  // Trailing 7 bytes remain 0x00
+
+  const out = new Uint8Array(total)
+  let prevCipher = new Uint8Array(8)
+  let prevD = new Uint8Array(8)
+
+  for (let offset = 0; offset < total; offset += 8) {
+    const p = buf.subarray(offset, offset + 8)
+    const d = new Uint8Array(8)
+    for (let j = 0; j < 8; j++) d[j] = p[j] ^ prevCipher[j]
+    const enc = teaEncryptBlock(d, key16)
+    const c = new Uint8Array(8)
+    for (let j = 0; j < 8; j++) c[j] = enc[j] ^ prevD[j]
+    out.set(c, offset)
+    prevCipher = c
+    prevD = d
+  }
+  return out
+}
+
+function buildEncV1Ekey(rawKeyBytes) {
+  const simpleKey = makeSimpleKey106()
+  const prefix8 = rawKeyBytes.subarray(0, 8)
+  const teaKey = new Uint8Array(16)
+  for (let i = 0; i < 8; i++) {
+    teaKey[i * 2] = simpleKey[i]
+    teaKey[i * 2 + 1] = prefix8[i]
+  }
+  const encryptedTail = tcTeaEncrypt(rawKeyBytes.subarray(8), teaKey)
+  const combined = new Uint8Array(8 + encryptedTail.length)
+  combined.set(prefix8, 0)
+  combined.set(encryptedTail, 8)
+  return Buffer.from(combined).toString('base64')
+}
+
+function encryptQmc2MapReference(plain, keyBytes) {
+  const n = keyBytes.length
+  const out = new Uint8Array(plain.length)
+  for (let i = 0; i < plain.length; i++) {
+    const idx = i > 0x7fff ? i % 0x7fff : i
+    const j = (idx * idx + 71214) % n
+    const rot = (j + 4) & 7
+    const v = keyBytes[j]
+    const mask = ((v << rot) & 0xff) | (v >>> rot)
+    out[i] = plain[i] ^ mask
+  }
+  return out
+}
+
+function encryptQmc2Rc4Reference(plain, key512) {
+  const n = key512.length
+  let hash = 1 >>> 0
+  for (let i = 0; i < n; i++) {
+    const b = key512[i]
+    if (b === 0) continue
+    const next = Math.imul(hash, b) >>> 0
+    if (next === 0 || next <= hash) break
+    hash = next
+  }
+  const baseS = new Uint8Array(n)
+  for (let i = 0; i < n; i++) baseS[i] = i & 0xff
+  let j0 = 0
+  for (let i = 0; i < n; i++) {
+    j0 = (j0 + baseS[i] + key512[i]) % n
+    const tmp = baseS[i]
+    baseS[i] = baseS[j0]
+    baseS[j0] = tmp
+  }
+  const segKey = (id, seed) => {
+    if (seed === 0) return 0
+    return Math.floor((hash / ((id + 1) * seed)) * 100.0)
+  }
+
+  const out = new Uint8Array(plain.length)
+  const firstEnd = Math.min(128, plain.length)
+  for (let i = 0; i < firstEnd; i++) {
+    const seed = key512[i % n]
+    out[i] = plain[i] ^ key512[segKey(i, seed) % n]
+  }
+
+  let pos = 128
+  while (pos < plain.length) {
+    const segId = Math.floor(pos / 5120)
+    const segOffset = pos % 5120
+    const segEnd = Math.min((segId + 1) * 5120, plain.length)
+    const s = new Uint8Array(baseS)
+    let si = 0
+    let sj = 0
+    const skipLen = (segKey(segId, key512[(segId & 0x1ff) % n]) & 0x1ff) + segOffset
+    for (let k = 0; k < skipLen; k++) {
+      si = (si + 1) % n
+      sj = (sj + s[si]) % n
+      const t = s[si]
+      s[si] = s[sj]
+      s[sj] = t
+    }
+    while (pos < segEnd) {
+      si = (si + 1) % n
+      sj = (sj + s[si]) % n
+      const t = s[si]
+      s[si] = s[sj]
+      s[sj] = t
+      const mask = s[(s[si] + s[sj]) % n]
+      out[pos] = plain[pos] ^ mask
+      pos++
+    }
+  }
+  return out
+}
+
+// ============================================================================
+// Full Host Sandbox Test Harness (PluginCore + NodePluginSandbox + Dispatcher)
+// ============================================================================
+
+async function createPluginHarness(code, customConfig = {}, options = {}) {
+  const artifact = readArtifact(code)
+  const manifest = artifact.header.manifest
+  const storageMap = new Map(options.initialStorage || [])
+  const vaultMap = new Map()
+  let activeAccountConnection = options.initialAccountConnection ?? null
+  let queueItems = []
+  let queueCurrentIndex = -1
+  let queueRevision = 'rev-0'
+  let currentPlayingTrack = null
+  const favoritesMap = new Map()
+  const viewStates = new Map()
+
+  const services = Object.create(null)
+  for (const method of Object.keys(CONTRACT)) {
+    services[method] = async () => null
+  }
+
+  services['config.get'] = async () => ({
+    syncLikeOnHeart: true,
+    syncListeningHistory: true,
+    allowTrialFallback: false,
+    preferEncryptedLossless: true,
+    enableQrcWordTiming: true,
+    enableTranslation: true,
+    enableRomanization: true,
+    ...customConfig,
+  })
+  services['http.request'] = async (data, hooks) => {
+    if (options.httpHandler) {
+      const mocked = await options.httpHandler(data, hooks)
+      if (mocked) return mocked
+    }
+    return requestNetwork(data, () => false, hooks.signal)
+  }
+  services['storage.get'] = async (data) => {
+    const key = typeof data.key === 'string' ? data.key : data.key?.key
+    return storageMap.has(key) ? structuredClone(storageMap.get(key)) : null
+  }
+  services['storage.set'] = async (data) => {
+    const key = typeof data.key === 'string' ? data.key : data.key?.key
+    storageMap.set(key, structuredClone(data.value))
+    return null
+  }
+  services['storage.delete'] = async (data) => {
+    const key = typeof data.key === 'string' ? data.key : data.key?.key
+    storageMap.delete(key)
+    return null
+  }
+  services['permissions.query'] = async () => ({ status: 'granted' })
+  services['permissions.request'] = async () => ({ status: 'granted' })
+  services['permissions.getGranted'] = async () =>
+    (manifest.uses?.permissions ?? []).map((p) => p.key)
+  services['accounts.current'] = async () => activeAccountConnection
+  services['accounts.reportExpired'] = async () => null
+  services['credentials.get'] = async (data) => {
+    const id = data?.credential?.id
+    return id && vaultMap.has(id) ? structuredClone(vaultMap.get(id)) : null
+  }
+  services['hooks.register'] = async () => null
+  services['hooks.invalidate'] = async () => null
+  services['events.register'] = async () => null
+  services['entries.invalidate'] = async () => null
+  services['ui.views.setState'] = async ({ args }) => {
+    viewStates.set(args[0], structuredClone(args[1]))
+    return null
+  }
+  let lastNavigationRequest = null
+  services['ui.pages.open'] = async () => null
+  services['ui.pages.close'] = async () => null
+  services['ui.navigation.open'] = async (data) => {
+    lastNavigationRequest = structuredClone(data)
+    return null
+  }
+  services['services.ui.toast'] = async () => null
+  services['services.player.getState'] = async () => ({
+    playing: !!currentPlayingTrack,
+    positionMs: 12000,
+    durationMs: 240000,
+    volume: 1,
+    muted: false,
+    repeat: 'all',
+    shuffle: false,
+    track: currentPlayingTrack,
+  })
+  services['services.player.play'] = async ({ args }) => {
+    const target = args[0]
+    if (target) {
+      const ref = target.ref ?? target
+      const found = queueItems.find((t) => t.ref.id === ref.id && t.ref.providerId === ref.providerId)
+      if (found) {
+        currentPlayingTrack = found
+        queueCurrentIndex = queueItems.indexOf(found)
+      }
+    }
+    return null
+  }
+  services['services.queue.get'] = async () => ({
+    items: structuredClone(queueItems),
+    currentIndex: queueCurrentIndex,
+    revision: queueRevision,
+  })
+  services['services.queue.replace'] = async ({ args }) => {
+    queueItems = structuredClone(args[0])
+    queueCurrentIndex = queueItems.length > 0 ? 0 : -1
+    currentPlayingTrack = queueItems[0] ?? null
+    queueRevision = 'rev-' + Date.now()
+    return {
+      items: structuredClone(queueItems),
+      currentIndex: queueCurrentIndex,
+      revision: queueRevision,
+    }
+  }
+  services['services.queue.append'] = async ({ args }) => {
+    queueItems.push(...structuredClone(args[0]))
+    if (queueCurrentIndex === -1 && queueItems.length > 0) queueCurrentIndex = 0
+    queueRevision = 'rev-' + Date.now()
+    return {
+      items: structuredClone(queueItems),
+      currentIndex: queueCurrentIndex,
+      revision: queueRevision,
+    }
+  }
+  services['services.favorites.list'] = async () => ({
+    items: [...favoritesMap.values()],
+  })
+  services['services.favorites.add'] = async ({ args }) => {
+    for (const item of args[0]) {
+      const ref = item.ref ?? item
+      favoritesMap.set(`${ref.providerId}:${ref.id}`, item.ref ? item : {
+        ref: { kind: 'track', providerId: ref.providerId, id: ref.id, scope: 'provider' },
+        title: ref.id,
+      })
+    }
+    return null
+  }
+  services['services.favorites.remove'] = async ({ args }) => {
+    for (const item of args[0]) {
+      const ref = item.ref ?? item
+      favoritesMap.delete(`${ref.providerId}:${ref.id}`)
+    }
+    return null
+  }
+  services['library.playlists.list'] = async () => ({ items: [] })
+
+  const dispatch = createDispatcher(services, {
+    pluginId: manifest.id,
+    manifest,
+    authorize: async (permissionKey, permission) => {
+      const declared = manifest.uses?.permissions?.find(
+        (p) => (permissionKey ? p.key === permissionKey : true) && p.name === permission,
+      )
+      if (!declared) {
+        throw new Error(`Undeclared permission ${permission} (key=${permissionKey ?? 'implicit'})`)
+      }
+    },
+    log: {
+      debug: () => {},
+      info: () => {},
+      warn: () => {},
+      error: () => {},
+    },
+  })
+
+  let sandbox
+  const core = await PluginCore.load(code, {
+    host: {
+      async activate(art, context) {
+        sandbox = new NodePluginSandbox(dispatch, (type, data) => {
+          if (type !== 'register') return
+          if (data.kind === 'provider') {
+            const impl = {}
+            for (const path of data.methods ?? []) {
+              if (!/^(tracks|playlists|charts|sharing)\.[a-zA-Z]+$/.test(path)) continue
+              const [group, name] = path.split('.')
+              impl[group] ??= {}
+              impl[group][name] = async (...args) => {
+                const operation = args.pop()
+                return sandbox.invoke(
+                  'provider',
+                  data.id,
+                  path,
+                  args,
+                  operation.signal,
+                  operation.id,
+                  activeAccountConnection?.id,
+                )
+              }
+            }
+            context.providers.register(data.id, impl)
+          } else if (data.kind === 'action') {
+            context.actions.register(data.id, (input, operation) =>
+              sandbox.invoke('action', data.id, '', [input], operation.signal, operation.id),
+            )
+          } else if (data.kind === 'ai-tool') {
+            context.aiTools.register(data.id, (input, operation) =>
+              sandbox.invoke('ai-tool', data.id, '', [input], operation.signal, operation.id),
+            )
+          } else if (data.kind === 'playlist-importer') {
+            context.playlistImporters.register(data.id, {
+              getTracks: (input, operation) =>
+                sandbox.invoke('playlist-importer', data.id, 'getTracks', [input], operation.signal, operation.id),
+            })
+          } else if (data.kind === 'lyric-converter') {
+            context.lyricConverters.register(data.id, {
+              parse: (input, operation) =>
+                sandbox.invoke('lyric-converter', data.id, 'parse', [input], operation.signal),
+              export: (input, operation) =>
+                sandbox.invoke('lyric-converter', data.id, 'export', [input], operation.signal),
+            })
+          }
+        })
+        await sandbox.start(art)
+        return () => sandbox.dispose()
+      },
+    },
+  })
+
+  return {
+    artifact,
+    core,
+    sandbox,
+    storageMap,
+    vaultMap,
+    viewStates,
+    getLastNavigation: () => lastNavigationRequest,
+    getQueue: () => queueItems,
+    setAccountConnection: (conn) => {
+      activeAccountConnection = conn
+    },
+    emitHostEvent: async (event, value) => {
+      await sandbox.send('host-event', { event, value })
+    },
+    setQueue: (items) => {
+      queueItems = structuredClone(items)
+      queueCurrentIndex = items.length ? 0 : -1
+      currentPlayingTrack = items[0] ?? null
+    },
+    dispose: async () => {
+      await core.dispose()
+      sandbox?.dispose()
+    },
+  }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test('1. Artifact & Manifest: strict tx provider/account IDs, Vue views, AI tools & skill', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const harness = await createPluginHarness(code)
+  try {
+    const snap = harness.core.snapshot()
+    assert.equal(snap.manifest.id, 'ceru.qq-account')
+    assert.equal(snap.manifest.manifestVersion, 3)
+
+    // Strict user requirement: platform/provider ID must be `tx`, NEVER `qq` or `QQMusic`
+    assert.deepEqual(snap.providers, ['tx'])
+    assert.equal(snap.manifest.provides.providers[0].id, 'tx')
+    assert.equal(snap.manifest.provides.accounts[0].id, 'tx')
+    assert.deepEqual(snap.manifest.provides.accounts[0].providers, ['tx'])
+
+    assert.deepEqual(snap.importers, ['tx-playlist'])
+    assert.deepEqual(snap.lyricConverters, ['tx-qrc'])
+    assert.deepEqual(snap.aiSkills, ['tx-assistant'])
+    assert.deepEqual([...snap.aiTools].sort(), [
+      'ai.artist',
+      'ai.daily',
+      'ai.listeningReport',
+      'ai.radio',
+      'ai.syncLikes',
+    ])
+
+    const resolvedTools = harness.core.listAiTools()
+    assert.deepEqual(resolvedTools.map((t) => t.name).sort(), [
+      'tx_artist_explore',
+      'tx_daily_recommend',
+      'tx_listening_report',
+      'tx_personal_radio',
+      'tx_sync_favorites',
+    ])
+
+    const skills = harness.core.readAiSkills()
+    assert.equal(skills.length, 1)
+    assert.equal(skills[0].id, 'tx-assistant')
+    assert.match(skills[0].content, /tx_daily_recommend/)
+    assert.match(skills[0].content, /tx_listening_report/)
+
+    // Enable native `/home/recent` (`history`) while keeping `recommend`/`playlists` out of Home/Playlist layout dumps
+    assert.deepEqual(snap.manifest.provides.accounts[0].capabilities, ['profile', 'history'])
+    assert.equal(snap.manifest.ui.slots, undefined)
+
+    // Verify source-conditional visibility (`selectedSource: 'tx'`) & login predicate
+    const pagesById = new Map(snap.manifest.ui.pages.map((p) => [p.id, p]))
+    assert.deepEqual({ ...pagesById.get('recommend')?.when }, { selectedSource: 'tx' })
+    assert.deepEqual({ ...pagesById.get('hub')?.when }, { selectedSource: 'tx' })
+    assert.deepEqual({ ...pagesById.get('library')?.when }, { predicate: 'library.visible' })
+
+    // Verify all 4 Vue SFC views + logic entry are compiled into the artifact
+    for (const modId of ['logic.main', 'view.login', 'view.recommend', 'view.hub', 'view.settings']) {
+      assert.ok(
+        typeof harness.artifact.modules[modId] === 'string' && harness.artifact.modules[modId].length > 50,
+        `Module ${modId} must be compiled`,
+      )
+    }
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test('2. QMCv2 Stream Transform (tx-qmc2): TC-TEA ekey + Map (0x7FFF/0x8000 boundary) & 5120-byte RC4 arbitrary Range seek', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const harness = await createPluginHarness(code)
+  try {
+    const factory = harness.sandbox.streamTransform('tx-qmc2')
+    assert.ok(factory, 'tx-qmc2 streamTransform must be registered on activation')
+    assert.equal(factory.seekable, true, 'tx-qmc2 must declare seekable: true for HTTP Range scrubbing')
+
+    // --- 2A. QMC2 Map (256-byte raw key -> EncV1 ekey) across 0x7FFF / 0x8000 boundary ---
+    const rawMapKey = new Uint8Array(256)
+    for (let i = 0; i < 256; i++) rawMapKey[i] = ((i * 29 + 73) & 0x7e) + 0x01
+    const mapEkey = buildEncV1Ekey(rawMapKey)
+
+    const plainFlac = new Uint8Array(70000)
+    plainFlac.set([0x66, 0x4c, 0x61, 0x43], 0) // "fLaC" magic header
+    for (let i = 4; i < plainFlac.length; i++) plainFlac[i] = (i * 131 + (i >>> 8) * 17) & 0xff
+    const cipherFlac = encryptQmc2MapReference(plainFlac, rawMapKey)
+
+    // Full stream decryption at offset = 0 across uneven chunk boundaries
+    const mapStream0 = await factory.create({ offset: 0, info: { ekey: mapEkey } })
+    const outChunks0 = []
+    for (let pos = 0, step = 4093; pos < cipherFlac.length; pos += step) {
+      const slice = cipherFlac.subarray(pos, Math.min(pos + step, cipherFlac.length))
+      outChunks0.push(await mapStream0.transform(slice))
+    }
+    outChunks0.push(await mapStream0.flush())
+    await mapStream0.dispose()
+    const recoveredMap0 = Buffer.concat(outChunks0.map((u) => Buffer.from(u)))
+    assert.equal(recoveredMap0.subarray(0, 4).toString('ascii'), 'fLaC')
+    assert.equal(
+      Buffer.compare(recoveredMap0, Buffer.from(plainFlac)),
+      0,
+      'QMC2 Map full stream must match plaintext byte-for-byte',
+    )
+
+    // Range seek decryption straddling 0x7FFF (32767) -> 0x8000 (32768) and 2*0x7FFF (0xFFFE)!
+    for (const [seekStart, seekLen] of [
+      [32760, 2048],
+      [65530, 1024],
+    ]) {
+      const mapStreamSeek = await factory.create({ offset: seekStart, info: { ekey: mapEkey } })
+      const seekSlice = await mapStreamSeek.transform(
+        cipherFlac.subarray(seekStart, seekStart + seekLen),
+      )
+      await mapStreamSeek.dispose()
+      assert.equal(
+        Buffer.compare(
+          Buffer.from(seekSlice),
+          Buffer.from(plainFlac.subarray(seekStart, seekStart + seekLen)),
+        ),
+        0,
+        `QMC2 Map Range seek [${seekStart}..${seekStart + seekLen}] must match plaintext byte-for-byte`,
+      )
+    }
+
+    // --- 2B. QMC2 Segmented RC4 (512-byte raw key > 300 -> EncV1 ekey) across 128, 5120, and 10240 boundaries ---
+    const rawRc4Key = new Uint8Array(512)
+    for (let i = 0; i < 512; i++) rawRc4Key[i] = ((i * 19 + 41) % 90) + 33
+    const rc4Ekey = buildEncV1Ekey(rawRc4Key)
+
+    const plainOgg = new Uint8Array(15000)
+    plainOgg.set([0x4f, 0x67, 0x67, 0x53], 0) // "OggS" magic header
+    for (let i = 4; i < plainOgg.length; i++) plainOgg[i] = (i * 97 + (i >>> 6) * 53) & 0xff
+    const cipherOgg = encryptQmc2Rc4Reference(plainOgg, rawRc4Key)
+
+    const rc4Stream0 = await factory.create({ offset: 0, info: { ekey: rc4Ekey } })
+    const rc4Chunks0 = [
+      await rc4Stream0.transform(cipherOgg.subarray(0, 100)),
+      await rc4Stream0.transform(cipherOgg.subarray(100, 5200)),
+      await rc4Stream0.transform(cipherOgg.subarray(5200)),
+      await rc4Stream0.flush(),
+    ]
+    await rc4Stream0.dispose()
+    const recoveredRc40 = Buffer.concat(rc4Chunks0.map((u) => Buffer.from(u)))
+    assert.equal(recoveredRc40.subarray(0, 4).toString('ascii'), 'OggS')
+    assert.equal(
+      Buffer.compare(recoveredRc40, Buffer.from(plainOgg)),
+      0,
+      'QMC2 RC4 full stream must match plaintext byte-for-byte',
+    )
+
+    // Arbitrary Range seek across first-128, segment 0 -> 1 (5110..5300), and segment 1 -> 2 (10230..10450)
+    for (const [start, end] of [
+      [64, 300],
+      [5110, 5300],
+      [10230, 10450],
+    ]) {
+      const s = await factory.create({ offset: start, info: { ekey: rc4Ekey } })
+      const dec = await s.transform(cipherOgg.subarray(start, end))
+      await s.dispose()
+      assert.equal(
+        Buffer.compare(Buffer.from(dec), Buffer.from(plainOgg.subarray(start, end))),
+        0,
+        `QMC2 RC4 Range seek [${start}..${end}] must match plaintext byte-for-byte`,
+      )
+    }
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test('3. Live QQ Music (tx) Search, SmartBox 4-Category Tips, Hot Search, QRC Lyrics, Artwork & Comments', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const harness = await createPluginHarness(code)
+  try {
+    // 3A. Song Search (`SearchRequest.query`)
+    const searchPage = await harness.core.invokeProvider('tx', 'tracks.search', [
+      { query: '周杰伦 晴天', limit: 10 },
+    ])
+    assertContentPage(searchPage)
+    assert.ok(searchPage.items.length >= 3, 'tracks.search should return songs for 周杰伦 晴天')
+    const firstTrack = searchPage.items[0]
+    assert.equal(firstTrack.ref.kind, 'track')
+    assert.equal(firstTrack.ref.providerId, 'tx')
+    assert.equal(firstTrack.ref.scope, 'provider')
+    assert.ok(
+      Array.isArray(firstTrack.metadata?.qualities) && firstTrack.metadata.qualities.length >= 1,
+      'Track metadata.qualities should advertise available QQ Music quality tiers',
+    )
+    assert.ok(
+      firstTrack.metadata?.artworkUrl?.startsWith('https://'),
+      'Track metadata.artworkUrl should use HTTPS high-res URL',
+    )
+
+    // 3B. Playlist Search
+    const plSearch = await harness.core.invokeProvider('tx', 'playlists.search', [
+      { query: '华语经典', limit: 8 },
+    ])
+    assertContentPage(plSearch)
+    assert.ok(plSearch.items.length >= 1, 'playlists.search should return QQ Music playlists')
+    assert.equal(plSearch.items[0].ref.providerId, 'tx')
+
+    // 3C. Categorized SmartBox Search Tips (`action: 'search.tips'`) & Hot Search
+    const tips = await harness.core.invokeAction('search.tips', { query: '周杰伦' })
+    assert.ok(Array.isArray(tips.order) && tips.order.length >= 2)
+    assert.ok(
+      tips.songs.length > 0 && tips.artists.length > 0,
+      'SmartBox search.tips should return categorized song and artist suggestions',
+    )
+
+    const hotKeywords = await harness.core.invokeProvider('tx', 'tracks.hotSearch', [])
+    assert.ok(
+      Array.isArray(hotKeywords) && hotKeywords.length >= 3,
+      'hotSearch should return trending queries',
+    )
+
+    // 3D. QRC Word-by-Word Lyrics + Translation/Romanization + LyricConverter Export
+    const qrcTrackRef = {
+      pluginId: 'ceru.qq-account',
+      kind: 'track',
+      providerId: 'tx',
+      id: '0039MnYb0qxYhV', // 周杰伦 - 晴天
+      scope: 'provider',
+    }
+    const lyricsDoc = await harness.core.invokeProvider('tx', 'tracks.lyrics', [qrcTrackRef])
+    assertLyricsDocument(lyricsDoc)
+    assert.ok(lyricsDoc.lines.length > 15, `Expected >15 lyric lines, got ${lyricsDoc.lines.length}`)
+    const wordLines = lyricsDoc.lines.filter((l) => Array.isArray(l.words) && l.words.length > 0)
+    assert.equal(lyricsDoc.format, 'crlyric', 'QRC 3DES+Zlib decryption should yield word-level crlyric')
+    assert.ok(wordLines.length > 10, 'Most lyric lines should carry word-by-word QRC timings')
+
+    // Test `tx-qrc` LyricConverter export formats (`LyricExportResult.text`)
+    for (const fmt of ['lrc', 'enhanced-lrc', 'yrc']) {
+      const exported = await harness.core.convertLyrics('tx-qrc', 'export', {
+        document: lyricsDoc,
+        format: fmt,
+      })
+      assert.equal(typeof exported.text, 'string')
+      assert.ok(exported.text.length > 100)
+    }
+
+    // 3E. Ultra-HD Cover Protocol (`tracks.artworkHires` -> T002M000 original master / 1500px + MusicItem.albumId fallback)
+    const hiresMaster = await harness.core.invokeProvider('tx', 'tracks.artworkHires', [
+      firstTrack.ref,
+      { artworkUrl: firstTrack.metadata?.artworkUrl },
+    ])
+    assert.ok(
+      typeof hiresMaster === 'string' &&
+        hiresMaster.startsWith('https://y.gtimg.cn/music/photo_new/T002') &&
+        hiresMaster !== firstTrack.metadata?.artworkUrl &&
+        (/\/T002M000[A-Za-z0-9]+\.jpg/.test(hiresMaster) ||
+          hiresMaster.includes('1500x1500') ||
+          hiresMaster.includes('800x800')),
+      `Expected verified Ultra-HD cover URL, got ${hiresMaster}`,
+    )
+
+    const hires1500 = await harness.core.invokeProvider('tx', 'tracks.artworkHires', [
+      firstTrack.ref,
+      { artworkUrl: firstTrack.metadata?.artworkUrl, targetSize: 1500 },
+    ])
+    assert.ok(
+      typeof hires1500 === 'string' && hires1500.includes('1500x1500'),
+      `targetSize=1500 should resolve 1500x1500 Ultra-HD cover, got ${hires1500}`,
+    )
+
+    // Simulate cache-hit / cross-plugin stripped ref (`artworkUrl: ''`, `song.albumId` from CeruMusic MusicItem)
+    const hiresFromAlbumId = await harness.core.invokeProvider('tx', 'tracks.artworkHires', [
+      { kind: 'track', providerId: 'tx', id: '0039MnYb0qxYhV' },
+      { artworkUrl: '', song: { songmid: '0039MnYb0qxYhV', albumId: '000MkMni19ClKG' } },
+    ])
+    assert.ok(
+      typeof hiresFromAlbumId === 'string' &&
+        hiresFromAlbumId.includes('T002M000000MkMni19ClKG.jpg'),
+      `Stripped ref with song.albumId should resolve original studio master cover, got ${hiresFromAlbumId}`,
+    )
+
+    const picFromAction = await harness.core.invokeAction('artwork.get', {
+      song: { songmid: '0039MnYb0qxYhV', albumId: '000MkMni19ClKG' },
+    })
+    assert.ok(
+      typeof picFromAction === 'string' &&
+        picFromAction.includes('T002R500x500M000000MkMni19ClKG.jpg'),
+    )
+
+    const hotComments = await harness.core.invokeAction('comments.hot', {
+      song: { songmid: '0039MnYb0qxYhV', id: '0039MnYb0qxYhV' },
+      page: 1,
+      limit: 10,
+    })
+    assert.ok(
+      Array.isArray(hotComments.comments) && hotComments.comments.length > 0,
+      'comments.hot should return real QQ Music comments',
+    )
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test('4. Live QQ Music (tx) 6-Dimension Playlist Square (incl. 官方专区), Toplists, URL Importer & Playback Resolution', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const harness = await createPluginHarness(code)
+  try {
+    // 4A. 6-Dimension Playlist Categories (`语种`, `流派`, `主题`, `心情`, `场景`, `官方专区`)
+    const catPage = await harness.core.invokeProvider('tx', 'playlists.categories', [])
+    assertContentPage(catPage)
+    assert.ok(catPage.items.length >= 40, `Expected >=40 category tags, got ${catPage.items.length}`)
+    const groups = new Set(catPage.items.map((c) => c.extensions?.group))
+    for (const expectedGroup of ['语种', '流派', '主题', '心情', '场景', '官方专区']) {
+      assert.ok(groups.has(expectedGroup), `Missing playlist category group: ${expectedGroup}`)
+    }
+    const rnb = catPage.items.find((c) => c.title.includes('R&B'))
+    assert.ok(rnb && !rnb.title.includes('&#'), 'HTML entities like R&#38;B must be decoded cleanly')
+    const hotCats = catPage.items.filter((c) => c.extensions?.hot === true)
+    assert.ok(hotCats.length >= 6, 'Hot quick-filter categories must be tagged')
+
+    // 4B. Playlist List (Default '全部' + Tag Category + 官方专区 Area) & Playlist Detail (`playlists.get`)
+    const allPlaylists = await harness.core.invokeProvider('tx', 'playlists.list', [
+      { kind: 'category', providerId: 'tx', id: '全部' },
+    ])
+    assertContentPage(allPlaylists)
+    assert.ok(allPlaylists.items.length >= 5, 'Default playlists.list should return playlists')
+    assert.equal(allPlaylists.items[0].ref.providerId, 'tx')
+
+    const taggedCat = hotCats[0]
+    const catPlaylists = await harness.core.invokeProvider('tx', 'playlists.list', [taggedCat.ref])
+    assertContentPage(catPlaylists)
+    assert.ok(catPlaylists.items.length >= 1, `Category ${taggedCat.title} should return playlists`)
+
+    const areaCat = catPage.items.find((c) => c.extensions?.group === '官方专区')
+    assert.ok(areaCat, '官方专区 category item should exist')
+    const areaPlaylists = await harness.core.invokeProvider('tx', 'playlists.list', [areaCat.ref])
+    assertContentPage(areaPlaylists)
+
+    const targetPlaylist = allPlaylists.items[0]
+    const plDetail = await harness.core.invokeProvider('tx', 'playlists.get', [targetPlaylist.ref])
+    assertContentPage(plDetail)
+    assert.ok(plDetail.items.length >= 1, 'playlists.get should return playlist tracks')
+    assert.equal(plDetail.items[0].ref.providerId, 'tx')
+    assert.equal(plDetail.items[0].ref.scope, 'provider')
+    if (targetPlaylist.playlist?.artworkUrl) {
+      assert.equal(
+        plDetail.playlist?.artworkUrl,
+        targetPlaylist.playlist.artworkUrl,
+        'playlists.get must preserve pre-supplied card artworkUrl so Chromium hits memory cache without re-fetching',
+      )
+    }
+
+    await harness.core.invokeAction('playlist.open', {
+      ref: targetPlaylist.ref,
+      title: targetPlaylist.title,
+      cover: targetPlaylist.playlist?.artworkUrl,
+      author: targetPlaylist.playlist?.author,
+      trackCount: targetPlaylist.playlist?.trackCount,
+    })
+    const navReq = harness.getLastNavigation()
+    assert.equal(navReq?.page, 'playlist')
+    assert.equal(navReq?.title, targetPlaylist.title)
+    assert.equal(navReq?.cover, targetPlaylist.playlist?.artworkUrl)
+    assert.equal(navReq?.ref?.data?.cover, targetPlaylist.playlist?.artworkUrl)
+
+    // 4C. Playlist URL Importer (`tx-playlist`)
+    const imported = await harness.core.importPlaylist(
+      'tx-playlist',
+      `https://y.qq.com/n/ryqq/playlist/${targetPlaylist.ref.id}?ADTAG=ryqq.playlist`,
+      undefined,
+      15,
+    )
+    assertContentPage(imported)
+    assert.ok(imported.items.length >= 1, 'tx-playlist importer must parse full ryqq URL')
+    assert.equal(imported.items[0].ref.providerId, 'tx')
+
+    // 4D. Charts / Leaderboards (`charts.list` & `charts.getTracks`)
+    const chartsPage = await harness.core.invokeProvider('tx', 'charts.list', [])
+    assertContentPage(chartsPage)
+    assert.ok(chartsPage.items.length >= 10, 'charts.list should return QQ Music toplists')
+    const firstChart = chartsPage.items[0]
+    assert.equal(firstChart.ref.providerId, 'tx')
+
+    const chartTracks = await harness.core.invokeProvider('tx', 'charts.getTracks', [firstChart.ref])
+    assertContentPage(chartTracks)
+    assert.ok(chartTracks.items.length >= 5, 'charts.getTracks should return ranked tracks')
+    assert.equal(chartTracks.items[0].ref.providerId, 'tx')
+
+    // 4E. Playback Resolution (`tracks.resolve`): verify contract on free playable track & VIP rejection policy
+    let resolvedPlayable = null
+    let resolvedVipBlocked = null
+    const candidates = [...chartTracks.items.slice(0, 10), ...plDetail.items.slice(0, 8)]
+    for (const track of candidates) {
+      const res = await harness.core.invokeProvider('tx', 'tracks.resolve', [track.ref, '128k'])
+      assertResolveResult(res)
+      if (res.ok && !resolvedPlayable) {
+        resolvedPlayable = res
+      } else if (!res.ok && !resolvedVipBlocked) {
+        resolvedVipBlocked = res
+      }
+      if (resolvedPlayable && resolvedVipBlocked) break
+    }
+
+    assert.ok(
+      resolvedPlayable || resolvedVipBlocked,
+      'tracks.resolve must return valid ResolveResult objects',
+    )
+    if (resolvedPlayable) {
+      assert.match(resolvedPlayable.url, /^https?:\/\//)
+      assert.equal(resolvedPlayable.requestHeaders?.Referer, 'https://y.qq.com/')
+    }
+    if (resolvedVipBlocked) {
+      assert.equal(
+        resolvedVipBlocked.error?.recovery?.mode,
+        'default',
+        'VIP/unentitled tracks must allow cross-source fallback recovery',
+      )
+    }
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test('5. Deep Host Integration: Component View States, Predicates, AI Tools, Artist/Album Context & Radio', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const harness = await createPluginHarness(code)
+  try {
+    // 5A. Visibility Predicate (`library.visible`), Recommend View State (`recommend.state`) & Settings (`settings.state`)
+    const libVisibleGuest = await harness.core.invokeAction('library.visible', {})
+    assert.equal(libVisibleGuest, false, 'library.visible predicate must hide playlist section when logged out')
+
+    const recState = await harness.core.invokeAction('recommend.state', {})
+    assert.equal(recState.loaded, true)
+    assert.ok(
+      recState.radarTracks.length >= 1 && recState.playlists.length >= 1,
+      'recommend.state must populate DiscoverRecommendView state with radar tracks and playlists',
+    )
+    assert.equal(harness.viewStates.get('recommend')?.loaded, true)
+
+    const settingsState = await harness.core.invokeAction('settings.state', {})
+    assert.equal(settingsState.settings.enableQrcWordTiming, true)
+    assert.equal(harness.viewStates.get('settings')?.settings?.syncLikeOnHeart, true)
+
+    const libView = await harness.core.invokeAction('render.library', {})
+    assertNativeView(libView)
+    assert.ok(
+      Array.isArray(libView.actions) && libView.actions.length >= 2,
+      'Library NativeView in guest mode should render guidance actions',
+    )
+
+    // 5B. Host Copilot AI Tools (`ai.daily` -> `tx_daily_recommend`, `ai.artist` -> `tx_artist_explore`)
+    const aiRec = await harness.core.invokeAiTool('ai.daily', { section: 'radar', limit: 6 })
+    assert.equal(aiRec.providerId, 'tx')
+    assert.ok(Array.isArray(aiRec.radar) && aiRec.radar.length >= 1)
+
+    const aiArtist = await harness.core.invokeAiTool('ai.artist', {
+      keyword: '王菲',
+      limit: 5,
+    })
+    assert.equal(aiArtist.found, true)
+    assert.ok(aiArtist.artist?.mid, 'tx_artist_explore should resolve artist MID and top songs')
+    assert.ok(Array.isArray(aiArtist.topTracks) && aiArtist.topTracks.length >= 1)
+
+    // 5C. Auto-Detect Currently Playing Track Context + Artist & Album Explorer Hub Actions
+    harness.setQueue([
+      {
+        ref: {
+          pluginId: 'ceru.qq-account',
+          kind: 'track',
+          providerId: 'tx',
+          id: aiArtist.topTracks[0].songMid,
+          scope: 'provider',
+        },
+        title: aiArtist.topTracks[0].title,
+        playable: true,
+        capabilities: ['music.resolve@1', 'music.lyrics@1'],
+        metadata: {
+          artists: ['王菲'],
+        },
+      },
+    ])
+    const hubInitial = await harness.core.invokeAction('hub.state', { activeTab: 'explore' })
+    assert.equal(
+      hubInitial.currentPlaying?.artistName?.includes('王菲'),
+      true,
+      'hub.state must detect currently playing artist so Explore tab auto-loads instead of showing an empty search wall',
+    )
+
+    const artistRes = await harness.core.invokeAction('hub.exploreArtist', {
+      singerMid: aiArtist.artist.mid,
+    })
+    assert.equal(artistRes.ok, true)
+    const hubSnapAfterArtist = harness.viewStates.get('hub')
+    assert.equal(hubSnapAfterArtist?.artistDetail?.artist?.mid, aiArtist.artist.mid)
+
+    if (aiArtist.albums?.length > 0) {
+      const albumRes = await harness.core.invokeAction('hub.exploreAlbum', {
+        albumMid: aiArtist.albums[0].albumMid,
+      })
+      assert.equal(albumRes.ok, true)
+      const hubSnapAfterAlbum = harness.viewStates.get('hub')
+      assert.equal(hubSnapAfterAlbum?.albumDetail?.album?.mid, aiArtist.albums[0].albumMid)
+    }
+
+    // 5D. Continuation Radio (`radio.start` -> queue replace -> `radio.stop` queue restore)
+    const previousTrack = {
+      ref: {
+        pluginId: 'ceru.qq-account',
+        kind: 'track',
+        providerId: 'tx',
+        id: '0039MnYb0qxYhV',
+        scope: 'provider',
+      },
+      title: '晴天',
+      playable: true,
+      capabilities: ['music.resolve@1', 'music.lyrics@1'],
+      metadata: {
+        artists: ['周杰伦'],
+      },
+    }
+    harness.setQueue([previousTrack])
+
+    const radioStarted = await harness.core.invokeAction('radio.start', { mode: 'guess' })
+    assert.equal(radioStarted.active, true)
+    assert.ok(
+      harness.getQueue().length >= 5,
+      'Radio start should populate host queue with recommended tx tracks',
+    )
+    assert.equal(harness.getQueue()[0].ref.providerId, 'tx')
+
+    const radioStopped = await harness.core.invokeAction('radio.stop', { restoreQueue: true })
+    assert.equal(radioStopped.snapshot.active, false)
+    assert.equal(
+      radioStopped.restored,
+      true,
+      'Stopping radio with restoreQueue=true must restore saved queue',
+    )
+    assert.equal(harness.getQueue().length, 1)
+    assert.equal(harness.getQueue()[0].ref.id, '0039MnYb0qxYhV')
+  } finally {
+    await harness.dispose()
+  }
+})
+
+test('6. Listening Duration Scrobbling (stat6.y.qq.com gzip XML), Listening Report & Native Account History', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const capturedStatPayloads = []
+
+  const syntheticSession = {
+    connectionId: 'conn-test-1',
+    uin: '1008611',
+    encryptUin: 'oK6k7w**',
+    musickey: 'Q_H_L_SYNTHETIC_KEY_123456',
+    loginType: 2,
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 60,
+    keyExpiresIn: 259200,
+    nickname: '澜音测试听众',
+    avatarUrl: 'https://y.gtimg.cn/music/photo_new/T001R300x300M0000025NhlN2yWrP4.jpg',
+    vipLevel: 'SVIP',
+    cookieOverridden: true,
+    updatedAt: Date.now(),
+  }
+
+  const syntheticSongRaw = {
+    id: 97773,
+    mid: '0039MnYb0qxYhV',
+    name: '晴天',
+    title: '晴天',
+    interval: 269,
+    singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+    album: { id: 8220, mid: '000MkMni19ClKG', name: '叶惠美' },
+  }
+
+  const harness = await createPluginHarness(
+    code,
+    { syncListeningHistory: true },
+    {
+      initialAccountConnection: { connectionId: 'conn-test-1', expired: false },
+      initialStorage: [['tx.sessions.v1', { list: [syntheticSession] }]],
+      httpHandler: async (req) => {
+        if (req.url === 'https://stat6.y.qq.com/android/fcgi-bin/imusic_tj') {
+          assert.equal(typeof req.body, 'string', 'http.request body across sandbox RPC must be a string')
+          capturedStatPayloads.push({ headers: req.headers, xml: req.body })
+
+          // Encode 5-zero-byte-prefixed zlib JSON receipt matching official stat6 gateway
+          const compressed = deflateSync(Buffer.from(JSON.stringify({ code: 0, msg: 'ok' }), 'utf8'))
+          const out = new Uint8Array(5 + compressed.length)
+          out.set(compressed, 5)
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/octet-stream' },
+            body: out.buffer,
+          }
+        }
+
+        if (req.url.includes('u.y.qq.com/cgi-bin/music')) {
+          const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+          const mod = parsed?.req_0?.module
+          const method = parsed?.req_0?.method
+
+          if (mod === 'music.getSession.session' && method === 'GetSession') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: { code: 0, data: { session: { uid: 'uid-ceru-1', sid: 'sid-ceru-1' } } },
+              },
+            }
+          }
+          if (mod === 'music.soundPower.SoundPowerSvr' && method === 'QueryLevelDetailPage') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    todayLT: 5400,
+                    medalNum: 18,
+                    powerInfo: { level: 8, name: 'S8', value: 32500, nextValue: 40000 },
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.individuation.ListenReportSvr' && method === 'GetListenReportHome') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    userInfo: { nick: '澜音测试听众', personaName: '深夜浪漫派' },
+                    consecutiveDays: 9,
+                    totalDays: 128,
+                    musicAge: { enable: true, age: 21.5 },
+                    musicMood: { enable: true, mood: '温柔治愈' },
+                    tasteDiversitys: { enable: true, score: 92 },
+                    starCloud: { enable: true, mainNode: { name: '周杰伦', cover: '' } },
+                    listenTime: {
+                      enable: true,
+                      listenTimeMin: 90,
+                      durationchart: [
+                        { date: '12/16', value: 45 },
+                        { date: '12/17', value: 90 },
+                      ],
+                    },
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.individuation.ListenReportSvr' && method === 'GetOverview') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    bar: { '202611': 120, '202612': 168 },
+                    listenTime: { activeHour: 22, listenCnt: 168, listenTimeSec: 5400 },
+                    dayTracks: [syntheticSongRaw],
+                    weekTracks: [syntheticSongRaw],
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.individuation.UserMusicProfileSvr' && method === 'GetUserMusicProfileList') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    rows: [
+                      {
+                        title: '听歌排行',
+                        cards: [
+                          {
+                            cmd: 8,
+                            title: '你的听歌周榜',
+                            subTitle: '每周更新',
+                            cover: 'https://y.gtimg.cn/music/photo_new/T002R500x500M000000MkMni19ClKG.jpg',
+                            tj_report: 'week-track',
+                            idList: [97773],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.individuation.UserMusicProfileSvr' && method === 'GetUserMusicProfileDetail') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    title: '你的听歌周榜',
+                    subTitle: '每周更新',
+                    tracks: [syntheticSongRaw],
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.musichallSong.RecentPlayList' && method === 'GetRecentPlayList') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    songlist: [syntheticSongRaw],
+                  },
+                },
+              },
+            }
+          }
+          if (mod === 'music.pf_song_detail_svr' && method === 'get_song_detail_yqq') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    track_info: syntheticSongRaw,
+                  },
+                },
+              },
+            }
+          }
+        }
+        return null
+      },
+    },
+  )
+
+  try {
+    // 1. Emit `player.changed` + `track.finished` (68 seconds played) and verify gzip XML stat6 scrobble
+    await harness.emitHostEvent('player.changed', {
+      playing: true,
+      positionMs: 1000,
+      durationMs: 269000,
+      track: {
+        ref: {
+          pluginId: 'ceru.qq-account',
+          providerId: 'tx',
+          kind: 'track',
+          id: '0039MnYb0qxYhV',
+          data: { songId: 97773, songType: 0, artistName: '周杰伦' },
+        },
+        title: '晴天',
+        durationMs: 269000,
+        metadata: { artists: ['周杰伦'] },
+      },
+    })
+
+    await harness.emitHostEvent('track.finished', {
+      track: { title: '晴天', artist: '周杰伦', source: 'tx' },
+      playedMs: 68000,
+      completed: true,
+    })
+
+    // Allow async scrobble task to complete
+    for (let i = 0; i < 30 && capturedStatPayloads.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+
+    assert.equal(capturedStatPayloads.length, 1, 'Must post XML play report to stat6.y.qq.com')
+    const { headers, xml } = capturedStatPayloads[0]
+    assert.match(headers['Content-Type'], /application\/xml/)
+    assert.match(xml, /<cid>228<\/cid>/)
+    assert.match(xml, /<uid>uid-ceru-1<\/uid>/)
+    assert.match(xml, /songid="97773"/)
+    assert.match(xml, /time="68"/)
+    assert.match(xml, /play_duration_mi="68000"/)
+    assert.match(xml, /audiotime="269000"/)
+    assert.match(xml, /co_singer="周杰伦"/)
+
+    // 2. Verify `hub.refreshReport` & `hub.loadProfileCard`
+    const refreshedHub = await harness.core.invokeAction('hub.refreshReport', {})
+    assert.equal(refreshedHub.scrobbleStatus.sessionReportedCount, 1)
+    assert.equal(refreshedHub.scrobbleStatus.sessionReportedSeconds, 68)
+    assert.equal(refreshedHub.listeningReport.todayListenSeconds, 5400)
+    assert.equal(refreshedHub.listeningReport.levelName, 'S8')
+    assert.equal(refreshedHub.listeningReport.personaName, '深夜浪漫派')
+    assert.equal(refreshedHub.listeningReport.durationChart.length, 2)
+    assert.equal(refreshedHub.listeningReport.recentTracks[0].id, '0039MnYb0qxYhV')
+    assert.equal(refreshedHub.listeningReport.profileCards.length, 1)
+
+    const cardDetailRes = await harness.core.invokeAction('hub.loadProfileCard', {
+      cardId: refreshedHub.listeningReport.profileCards[0].id,
+    })
+    assert.equal(cardDetailRes.ok, true)
+    assert.equal(cardDetailRes.count, 1)
+
+    // 3. Verify `ai.listeningReport` (`tx_listening_report`)
+    const aiReport = await harness.core.invokeAiTool('ai.listeningReport', { limit: 5 })
+    assert.equal(aiReport.providerId, 'tx')
+    assert.equal(aiReport.todayListenMinutes, 90)
+    assert.equal(aiReport.levelName, 'S8')
+    assert.equal(aiReport.recentTracks[0].songMid, '0039MnYb0qxYhV')
+
+    // 4. Verify Native `/home/recent` Account History (`accounts.tx.history.list`)
+    const accountHistoryPage = await harness.sandbox.invoke(
+      'account',
+      'tx',
+      'history.list',
+      [{ account: { id: 'conn-test-1', credential: { id: 'cred-1' } }, request: { limit: 20 } }],
+      new AbortController().signal,
+      'op-account-history',
+    )
+    assertContentPage(accountHistoryPage)
+    assert.ok(accountHistoryPage.items.length >= 1)
+    assert.equal(accountHistoryPage.items[0].ref.id, '0039MnYb0qxYhV')
+    assert.equal(
+      accountHistoryPage.items[0].ref.scope,
+      undefined,
+      'AccountCollections strictly requires account-scoped track refs without scope="provider"',
+    )
+  } finally {
+    await harness.dispose()
+  }
+})
+

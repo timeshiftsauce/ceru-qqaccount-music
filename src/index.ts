@@ -1,0 +1,1969 @@
+import {
+  defineNativeView,
+  definePlugin,
+  type ContentEntity,
+  type JsonObject,
+  type JsonValue,
+  type MusicTrack,
+  type NativeViewSection,
+  type OperationContext,
+  type ResourceRef,
+} from '@shiqianjiang/ceru-plugin-sdk'
+import type { PluginConfig } from '@ceru/plugin-config'
+import {
+  ACCOUNT_ID,
+  IMPORTER_ID,
+  LYRIC_CONVERTER_ID,
+  PERMISSION_KEYS,
+  PROVIDER_ID,
+  STREAM_TRANSFORM_ID,
+} from './constants.js'
+import { createFallbackPngDataUrl } from './crypto/hash.js'
+import { createQmc2StreamTransformFactory } from './crypto/qmc2.js'
+import { buildQqCrLyric } from './crypto/qrc.js'
+import {
+  parseUserCookieInput,
+  QqAuthManager,
+  type ActiveQrChallenge,
+} from './api/auth.js'
+import { QqCatalogApi } from './api/catalog.js'
+import { QqMusicClient } from './api/client.js'
+import { QqLibraryApi } from './api/library.js'
+import { QqListeningService } from './api/listening.js'
+import {
+  buildAlbumCoverUrl,
+  buildQqHiresCandidateUrls,
+  extractQqPhotoIdentity,
+  extractValidQqMid,
+  toMusicTrack,
+  toPlaylistEntity,
+  toSerializedHubTrack,
+} from './api/normalizer.js'
+import { QqPlaybackService } from './api/playback.js'
+import { QqPlaylistAndChartApi } from './api/playlist.js'
+import { QqRecommendService } from './api/recommend.js'
+import { QqRadioController } from './sync/radio.js'
+import { QqSyncService } from './sync/syncService.js'
+import type {
+  DiscoverSerializedPlaylist,
+  DiscoverViewState,
+  HubSerializedTrack,
+  HubViewState,
+  LoginModalCustomState,
+  NormalizedTrackInfo,
+  PluginRuntimeSettings,
+  QqAlbumSummary,
+  QqArtistSummary,
+  QqListeningReportState,
+  QqPlaylistSummary,
+  SettingsViewState,
+} from './types.js'
+
+const STORAGE_SETTINGS_KEY = 'tx.settings.v1'
+
+export default definePlugin(async (ctx) => {
+  const client = new QqMusicClient(ctx)
+  const authManager = new QqAuthManager(ctx, client)
+  const catalogApi = new QqCatalogApi(client, ctx.plugin.id)
+  const playbackService = new QqPlaybackService(ctx, client, catalogApi)
+  const playlistApi = new QqPlaylistAndChartApi(client, catalogApi, ctx.plugin.id)
+  const recommendService = new QqRecommendService(client, catalogApi, playlistApi, ctx.plugin.id)
+  const libraryApi = new QqLibraryApi(client, catalogApi, ctx.plugin.id)
+  const listeningService = new QqListeningService(
+    ctx,
+    ctx.plugin.id,
+    client,
+    catalogApi,
+    libraryApi,
+  )
+  const radioController = new QqRadioController(ctx, client, authManager, catalogApi, recommendService)
+  const syncService = new QqSyncService(
+    ctx,
+    client,
+    authManager,
+    catalogApi,
+    playlistApi,
+    libraryApi,
+  )
+
+  await authManager.ensureLoaded()
+
+  // ==================== Runtime Settings Management ====================
+
+  const defaultConfig = (await ctx.config.get<PluginConfig>().catch(() => ({}))) as Partial<PluginRuntimeSettings>
+  let runtimeSettings: PluginRuntimeSettings = {
+    syncLikeOnHeart: defaultConfig.syncLikeOnHeart !== false,
+    syncListeningHistory: defaultConfig.syncListeningHistory !== false,
+    allowTrialFallback: defaultConfig.allowTrialFallback === true,
+    preferEncryptedLossless: defaultConfig.preferEncryptedLossless !== false,
+    enableQrcWordTiming: defaultConfig.enableQrcWordTiming !== false,
+    enableTranslation: defaultConfig.enableTranslation !== false,
+    enableRomanization: defaultConfig.enableRomanization !== false,
+  }
+
+  const storedOverrides = await ctx.storage
+    .get<Partial<PluginRuntimeSettings>>(STORAGE_SETTINGS_KEY)
+    .catch(() => null)
+  if (storedOverrides && typeof storedOverrides === 'object') {
+    runtimeSettings = {
+      ...runtimeSettings,
+      ...Object.fromEntries(
+        Object.entries(storedOverrides).filter(([, val]) => typeof val === 'boolean'),
+      ),
+    }
+  }
+
+  // ==================== Active Login Modal & Hub State ====================
+
+  let activeQrChallenge: ActiveQrChallenge | null = null
+  let pendingCookieCredential: string | null = null
+  let loginCustomState: LoginModalCustomState = {
+    channel: 'qq',
+    qrImage: '',
+    status: 'waiting',
+    message: '',
+    expiresAt: 0,
+  }
+
+  const hiresCoverCache = new Map<string, string>()
+  let cachedUserPlaylists: QqPlaylistSummary[] = []
+  let cachedListeningReport: QqListeningReportState | undefined
+  let hubState: HubViewState = {
+    signedIn: false,
+    radio: radioController.snapshot(),
+    settings: runtimeSettings,
+    scrobbleStatus: listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory),
+    activeTab: 'explore',
+    qqPlaylists: [],
+    localPlaylists: [],
+  }
+
+  let discoverState: DiscoverViewState = {
+    loaded: false,
+    signedIn: false,
+    radio: radioController.snapshot(),
+    radarTitle: '听歌雷达',
+    dailyTracks: [],
+    radarTracks: [],
+    newTracks: [],
+    playlists: [],
+    updatedAt: 0,
+  }
+
+  function musicTrackToHubTrack(track: MusicTrack): HubSerializedTrack {
+    const refData = (track.ref.data || {}) as Record<string, any>
+    const artistNames = track.metadata?.artists || []
+    return {
+      id: track.ref.id,
+      songId: Number(refData.songId || 0),
+      title: track.title,
+      artist: artistNames.join(' / ') || String(refData.artistName || '未知歌手'),
+      artists:
+        refData.artistMid && artistNames[0]
+          ? [{ mid: String(refData.artistMid), name: artistNames[0] }]
+          : artistNames.map((n) => ({ mid: '', name: n })),
+      albumTitle: track.metadata?.album?.title || String(refData.albumTitle || ''),
+      albumMid: track.metadata?.album?.id || String(refData.albumMid || ''),
+      durationMs: Number(track.durationMs || track.metadata?.durationMs || 0),
+      artworkUrl: track.metadata?.artworkUrl || '',
+      vip: Number(refData.payPlay || 0) > 0,
+      qualities: track.metadata?.qualities || [],
+      ref: track.ref,
+    }
+  }
+
+  function systemOperation(): OperationContext {
+    return {
+      id: `tx-sys-${Date.now().toString(36)}`,
+      deadlineAt: Date.now() + 60_000,
+      signal: new AbortController().signal,
+    } as OperationContext
+  }
+
+  async function publishLoginModalState(patch: Partial<LoginModalCustomState>) {
+    loginCustomState = { ...loginCustomState, ...patch }
+    await ctx.ui.views
+      .setState('login', { custom: loginCustomState as unknown as JsonObject })
+      .catch(() => {})
+  }
+
+  async function publishSettingsViewState(op: OperationContext): Promise<SettingsViewState> {
+    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+    const signedIn = !!authCtx.session?.musickey
+    const vipLevel = authCtx.session?.vipLevel || 'FREE'
+    const st: SettingsViewState = {
+      signedIn,
+      ...(signedIn && authCtx.session
+        ? {
+            nickname: authCtx.session.nickname || authCtx.session.uin,
+            vipLabel:
+              vipLevel === 'SVIP' ? '超级会员 SVIP' : vipLevel === 'VIP' ? '绿钻豪华版' : '普通用户',
+          }
+        : {}),
+      settings: runtimeSettings,
+      scrobbleStatus: listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory),
+    }
+    await ctx.ui.views.setState('settings', st as unknown as JsonObject).catch(() => {})
+    return st
+  }
+
+  async function refreshRecommendState(
+    op: OperationContext,
+    forceRefresh = false,
+  ): Promise<DiscoverViewState> {
+    const bundle = await authManager.withAuthRetry(op, false, (auth) =>
+      recommendService.getDiscoverBundle(auth, op, forceRefresh),
+    )
+    const playlists: DiscoverSerializedPlaylist[] = bundle.recommendedPlaylists.map((pl) => ({
+      id: pl.ref.id,
+      title: pl.title,
+      subtitle: pl.subtitle || pl.playlist?.author || '精选歌单',
+      ...(pl.playlist?.author ? { author: pl.playlist.author } : {}),
+      ...(pl.playlist?.description ? { description: pl.playlist.description } : {}),
+      artworkUrl: pl.playlist?.artworkUrl || pl.metadata?.artworkUrl || '',
+      ...(pl.playlist?.trackCount ? { trackCount: pl.playlist.trackCount } : {}),
+      ref: pl.ref,
+    }))
+
+    discoverState = {
+      loaded: true,
+      signedIn: bundle.signedIn,
+      ...(bundle.nickname ? { nickname: bundle.nickname } : {}),
+      radio: radioController.snapshot(),
+      radarTitle: bundle.radarTitle || '听歌雷达',
+      dailyTracks: bundle.dailyTracks.map(musicTrackToHubTrack),
+      radarTracks: bundle.radarTracks.map(musicTrackToHubTrack),
+      newTracks: bundle.newTracks.map(musicTrackToHubTrack),
+      playlists,
+      updatedAt: Date.now(),
+    }
+
+    await ctx.ui.views.setState('recommend', discoverState as unknown as JsonObject).catch(() => {})
+    return discoverState
+  }
+
+  function buildCurrentPlayingInfo(
+    track: ContentEntity | MusicTrack | null | undefined,
+  ): HubViewState['currentPlaying'] {
+    if (!track) return undefined
+    const refData = (track.ref.data || {}) as Record<string, any>
+    const cached =
+      track.ref.providerId === PROVIDER_ID ? catalogApi.getCachedTrack(track.ref.id) : undefined
+    const albumMid =
+      String(refData.albumMid || cached?.albumMid || track.metadata?.album?.id || '') || undefined
+    const artworkUrl =
+      track.metadata?.artworkUrl ||
+      cached?.artworkUrl ||
+      (albumMid ? buildAlbumCoverUrl(albumMid, 300) : '') ||
+      undefined
+    return {
+      songMid: track.ref.id,
+      title: track.title,
+      artistName:
+        String(refData.artistName || '') ||
+        cached?.artists.map((a) => a.name).join(' / ') ||
+        track.metadata?.artists?.join(' / ') ||
+        '',
+      artistMid: String(refData.artistMid || cached?.artists[0]?.mid || '') || undefined,
+      albumTitle:
+        String(refData.albumTitle || cached?.albumTitle || track.metadata?.album?.title || '') ||
+        undefined,
+      albumMid,
+      artworkUrl,
+    }
+  }
+
+  async function refreshHubState(
+    op: OperationContext,
+    patch?: Partial<HubViewState>,
+    options?: { interactive?: boolean },
+  ): Promise<HubViewState> {
+    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+
+    const signedIn = !!authCtx.session?.musickey
+    let currentPlaying: HubViewState['currentPlaying'] | undefined
+    const permStatus = (await ctx.permissions.query({ key: PERMISSION_KEYS.PLAYER_READ })).status
+    const canReadPlayer =
+      permStatus === 'granted' || (options?.interactive === true && permStatus !== 'denied')
+    if (canReadPlayer) {
+      const playerState = await ctx.player
+        .getState({ permissionKey: PERMISSION_KEYS.PLAYER_READ, operation: op })
+        .catch(() => null)
+      currentPlaying = buildCurrentPlayingInfo(playerState?.track)
+    }
+
+    if (signedIn && (!cachedUserPlaylists.length || patch?.qqPlaylists !== undefined)) {
+      cachedUserPlaylists =
+        patch?.qqPlaylists ??
+        (await authManager
+          .withAuthRetry(op, false, (a) => libraryApi.listUserPlaylists(a, op))
+          .catch(() => cachedUserPlaylists))
+    } else if (!signedIn) {
+      cachedUserPlaylists = []
+    }
+
+    if (!signedIn) {
+      cachedListeningReport = undefined
+    } else if (
+      (patch?.activeTab ?? hubState.activeTab) === 'report' &&
+      !cachedListeningReport &&
+      patch?.listeningReport === undefined
+    ) {
+      cachedListeningReport = await authManager
+        .withAuthRetry(op, false, (a) => listeningService.fetchListeningReport(a, op))
+        .catch(() => undefined)
+    }
+
+    const localPlaylists = await syncService.listCeruPlaylists(op).catch(() => [])
+
+    const vipLevel = authCtx.session?.vipLevel || 'FREE'
+    const vipLabel =
+      vipLevel === 'SVIP' ? '超级会员 SVIP' : vipLevel === 'VIP' ? '绿钻豪华版' : '普通用户'
+
+    hubState = {
+      ...hubState,
+      ...patch,
+      signedIn,
+      account:
+        signedIn && authCtx.session
+          ? {
+              uin: authCtx.session.uin,
+              nickname: authCtx.session.nickname || authCtx.session.uin,
+              avatarUrl: authCtx.session.avatarUrl || '',
+              vipLevel,
+              vipLabel,
+            }
+          : undefined,
+      radio: radioController.snapshot(),
+      settings: runtimeSettings,
+      scrobbleStatus: listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory),
+      ...(patch?.listeningReport !== undefined
+        ? { listeningReport: patch.listeningReport }
+        : cachedListeningReport
+          ? { listeningReport: cachedListeningReport }
+          : { listeningReport: undefined }),
+      ...(currentPlaying ? { currentPlaying } : { currentPlaying: undefined }),
+      qqPlaylists: cachedUserPlaylists,
+      localPlaylists,
+    }
+
+    await ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {})
+    return hubState
+  }
+
+  radioController.setChangeListener((snapshot) => {
+    hubState = { ...hubState, radio: snapshot }
+    discoverState = { ...discoverState, radio: snapshot }
+    void ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {})
+    void ctx.ui.views.setState('recommend', discoverState as unknown as JsonObject).catch(() => {})
+  })
+
+  // ==================== 1. Register QMCv2 Seekable Stream Transform ====================
+
+  ctx.effects.add(
+    ctx.streams.registerTransform(STREAM_TRANSFORM_ID, createQmc2StreamTransformFactory()),
+  )
+
+  // ==================== 2. Register Music Provider (`id: "tx"`) ====================
+
+  ctx.effects.add(
+    ctx.providers.register(PROVIDER_ID, {
+      tracks: {
+        async search(request, op) {
+          const query = String(request?.query ?? (request as any)?.text ?? '')
+          return authManager.withAuthRetry(op, false, (auth) =>
+            catalogApi.searchTracks(
+              query,
+              request?.cursor ? Number(request.cursor) || 1 : 1,
+              request?.limit || 30,
+              auth,
+              op,
+            ),
+          )
+        },
+        async resolve(resource, quality, op) {
+          return authManager.withAuthRetry(op, false, (auth) =>
+            playbackService.resolveTrack(resource, quality, runtimeSettings, auth, op),
+          )
+        },
+        async lyrics(resource, op) {
+          return authManager.withAuthRetry(op, false, (auth) =>
+            catalogApi.getLyrics(resource, runtimeSettings, auth, op),
+          )
+        },
+        async hotSearch(op) {
+          return catalogApi.getHotSearch(op)
+        },
+        async artwork(resource, op) {
+          const data = (resource.data || {}) as Record<string, any>
+          const cachedMid = extractValidQqMid(
+            data.albumMid || catalogApi.getCachedTrack(resource.id)?.albumMid,
+          )
+          if (cachedMid) {
+            return buildAlbumCoverUrl(cachedMid, 500) || undefined
+          }
+          const detail = await authManager
+            .withAuthRetry(op, false, (auth) => catalogApi.getSongDetail(resource.id, auth, op))
+            .catch(() => null)
+          return detail?.artworkUrl || undefined
+        },
+        async artworkHires(resource, request, op) {
+          const song = (request as any)?.song || {}
+          const urlCandidates: (unknown | undefined)[] = [
+            request?.artworkUrl,
+            song?.img,
+            song?.metadata?.artworkUrl,
+          ]
+
+          let albumMid =
+            extractValidQqMid((resource.data as any)?.albumMid) ||
+            extractValidQqMid(song?.albumMid) ||
+            extractValidQqMid(song?.albummid) ||
+            extractValidQqMid(song?.albumId) ||
+            extractValidQqMid(song?.albumMeta?.id) ||
+            extractValidQqMid(song?.pluginResource?.data?.albumMid) ||
+            extractValidQqMid(song?.metadata?.album?.id)
+
+          const photoIdentity = extractQqPhotoIdentity(urlCandidates)
+          if (!albumMid && !photoIdentity) {
+            const songMid = String(
+              resource?.id || song?.songmid || song?.pluginResource?.id || '',
+            ).trim()
+            if (songMid) {
+              const cached = catalogApi.getCachedTrack(songMid)
+              if (cached?.albumMid) {
+                albumMid = extractValidQqMid(cached.albumMid)
+              }
+              if (cached?.artworkUrl) {
+                urlCandidates.push(cached.artworkUrl)
+              }
+              if (!albumMid && !extractQqPhotoIdentity(urlCandidates)) {
+                const detail = await authManager
+                  .withAuthRetry(op, false, (auth) => catalogApi.getSongDetail(songMid, auth, op))
+                  .catch(() => null)
+                if (detail?.albumMid) {
+                  albumMid = extractValidQqMid(detail.albumMid)
+                }
+                if (detail?.artworkUrl) {
+                  urlCandidates.push(detail.artworkUrl)
+                }
+              }
+            }
+          }
+
+          const candidates = buildQqHiresCandidateUrls(
+            urlCandidates,
+            albumMid,
+            request?.targetSize,
+          )
+          if (candidates.length === 0) return undefined
+
+          const cacheKey = `${photoIdentity?.kind || 'T002'}:${photoIdentity?.mid || albumMid || candidates[0]}:${request?.targetSize || 'max'}`
+          const memoized = hiresCoverCache.get(cacheKey)
+          if (memoized) return memoized
+
+          const canProbe = await client
+            .ensurePermission(PERMISSION_KEYS.NETWORK, op, false)
+            .catch(() => false)
+          if (!canProbe) {
+            return candidates[candidates.length - 1]
+          }
+
+          for (const candidateUrl of candidates) {
+            try {
+              const resp = await ctx.http.request({
+                url: candidateUrl,
+                method: 'HEAD',
+                permissionKey: PERMISSION_KEYS.NETWORK,
+                operation: op,
+                timeoutMs: 2500,
+              })
+              if (resp.status >= 200 && resp.status < 300) {
+                if (hiresCoverCache.size >= 512) {
+                  const oldest = hiresCoverCache.keys().next().value
+                  if (oldest) hiresCoverCache.delete(oldest)
+                }
+                hiresCoverCache.set(cacheKey, candidateUrl)
+                return candidateUrl
+              }
+            } catch {
+              // Network timeout on HEAD probe: fall back to verified 800x800 tier without blocking SMTC
+              return candidates[candidates.length - 1]
+            }
+          }
+
+          return undefined
+        },
+      },
+      playlists: {
+        async search(request, op) {
+          const query = String(request?.query ?? (request as any)?.text ?? '')
+          return authManager.withAuthRetry(op, false, (auth) =>
+            catalogApi.searchPlaylists(
+              query,
+              request?.cursor ? Number(request.cursor) || 1 : 1,
+              request?.limit || 30,
+              auth,
+              op,
+            ),
+          )
+        },
+        async categories(op) {
+          return playlistApi.getCategories(op)
+        },
+        async list(categoryRef, cursor, op) {
+          return playlistApi.listByCategory(categoryRef, cursor, op)
+        },
+        async get(playlistRef, cursor, op) {
+          return authManager.withAuthRetry(op, false, (auth) =>
+            playlistApi.getPlaylistTracks(playlistRef, cursor, 100, auth, op),
+          )
+        },
+      },
+      charts: {
+        async list(op) {
+          return playlistApi.listCharts(op)
+        },
+        async getTracks(chartRef, cursor, op) {
+          return authManager.withAuthRetry(op, false, (auth) =>
+            playlistApi.getChartTracks(chartRef, cursor, auth, op),
+          )
+        },
+      },
+    }),
+  )
+
+  // ==================== 3. Register Account (`id: "tx"`, QQ/WX QR + Cookie + Auto-Refresh) ====================
+
+  async function initChallengeForChannel(channel: 'qq' | 'wx', op: OperationContext) {
+    await publishLoginModalState({
+      channel,
+      status: 'loading',
+      message: channel === 'qq' ? '正在获取 QQ 官方登录二维码…' : '正在获取微信官方登录二维码…',
+    })
+    try {
+      const challenge =
+        channel === 'qq'
+          ? await authManager.createQqQrChallenge(op)
+          : await authManager.createWxQrChallenge(op)
+      activeQrChallenge = challenge
+      await publishLoginModalState({
+        channel,
+        qrImage: challenge.qrImage,
+        status: 'waiting',
+        message: '',
+        expiresAt: challenge.expiresAt,
+      })
+      return challenge
+    } catch (error) {
+      await publishLoginModalState({
+        channel,
+        status: 'error',
+        message: error instanceof Error ? error.message : '获取二维码失败，请刷新重试',
+      })
+      throw error
+    }
+  }
+
+  ctx.effects.add(
+    ctx.accounts.register(ACCOUNT_ID, {
+      async login(request, op) {
+        pendingCookieCredential = null
+        activeQrChallenge = null
+
+        if (request.method === 'form') {
+          const submitted = await request.auth.form({
+            fields: [
+              {
+                key: 'cookie',
+                type: 'password',
+                label: 'QQ音乐 Cookie（需包含 uin 与 qm_keyst / qqmusic_key）或 JSON 凭据',
+              },
+            ],
+          })
+          if (!submitted) return null
+          const parsed = parseUserCookieInput(submitted.cookie)
+          const verified = await authManager.enrichProfileAndVip(parsed, null, op)
+          const cookieString = authManager.stageLoginSession(verified)
+          return {
+            credential: cookieString,
+            binding: {
+              origin: 'https://u.y.qq.com',
+              sendAs: 'cookie',
+            },
+          }
+        }
+
+        // Default `qrcode` modal with `view: 'login'` (supports QQ QR, WeChat QR, and Cookie tabs!)
+        let initialPng = createFallbackPngDataUrl()
+        try {
+          const qqChallenge = await initChallengeForChannel('qq', op)
+          initialPng = qqChallenge.qrImage
+        } catch {
+          // Keep fallback PNG so custom LoginModal.vue still mounts allowing retry / WeChat / Cookie tab
+        }
+
+        return request.auth.qrcode({
+          image: initialPng,
+          view: 'login',
+          expiresInMs: 300_000,
+          async poll(pollOp) {
+            pollOp.signal.throwIfAborted()
+
+            // Completed via Cookie tab inside `LoginModal.vue`
+            if (pendingCookieCredential) {
+              const cred = pendingCookieCredential
+              pendingCookieCredential = null
+              await publishLoginModalState({
+                status: 'confirmed',
+                message: 'Cookie 验证通过，正在完成登录…',
+              })
+              return {
+                status: 'done',
+                credential: cred,
+                binding: {
+                  origin: 'https://u.y.qq.com',
+                  sendAs: 'cookie',
+                },
+              }
+            }
+
+            if (loginCustomState.channel === 'cookie' || !activeQrChallenge) {
+              return { status: 'waiting' }
+            }
+
+            if (Date.now() > activeQrChallenge.expiresAt) {
+              await publishLoginModalState({
+                status: 'expired',
+                message: '二维码已过期，请点击「刷新二维码」',
+              })
+              return { status: 'waiting' }
+            }
+
+            try {
+              const res =
+                activeQrChallenge.channel === 'qq'
+                  ? await authManager.pollQqQrChallenge(activeQrChallenge, pollOp)
+                  : await authManager.pollWxQrChallenge(activeQrChallenge, pollOp)
+
+              if (res.status === 'expired') {
+                await publishLoginModalState({
+                  status: 'expired',
+                  message: '二维码已过期，请点击「刷新二维码」',
+                })
+                return { status: 'waiting' }
+              }
+
+              if (res.status === 'scanned') {
+                await publishLoginModalState({
+                  status: 'scanned',
+                  message: '已扫码，请在手机上确认登录',
+                })
+                return { status: 'scanned' }
+              }
+
+              if (res.status === 'done') {
+                await publishLoginModalState({
+                  status: 'confirmed',
+                  message: '登录成功，正在同步账号资料…',
+                })
+                return {
+                  status: 'done',
+                  credential: res.cookieString,
+                  binding: {
+                    origin: 'https://u.y.qq.com',
+                    sendAs: 'cookie',
+                  },
+                }
+              }
+
+              return { status: 'waiting' }
+            } catch (error) {
+              pollOp.signal.throwIfAborted()
+              ctx.log.warn('轮询 QQ/微信登录状态失败', {
+                message: error instanceof Error ? error.message : String(error),
+              })
+              return { status: 'waiting' }
+            }
+          },
+        })
+      },
+
+      history: {
+        async list(account, request, op) {
+          const limit = Math.max(1, Math.min(100, Number(request?.limit) || 40))
+          const items = await authManager.withAuthRetry(op, true, (auth) =>
+            listeningService.readMergedHistory(
+              { session: auth.session, credential: auth.credential ?? account.credential },
+              op,
+              limit,
+              {
+                accountScoped: true,
+                connectionId: account.id,
+              },
+            ),
+          )
+          return {
+            items,
+            hasMore: false,
+            total: items.length,
+          }
+        },
+      },
+
+      async profile(account, op) {
+        const { profile } = await authManager.bindSessionToConnection(
+          account.id,
+          account.credential,
+          op,
+        )
+        recommendService.invalidate()
+        cachedUserPlaylists = []
+        cachedListeningReport = undefined
+        void ctx.entries.invalidate().catch(() => {})
+        return profile
+      },
+
+      async validate(account, op) {
+        return authManager.validateConnection(account.id, account.credential, op)
+      },
+
+      async logout(account, op) {
+        await authManager.removeConnection(account.id, account.credential, op)
+        recommendService.invalidate()
+        cachedUserPlaylists = []
+        cachedListeningReport = undefined
+        void radioController.stop(false, op).catch(() => {})
+        void ctx.entries.invalidate().catch(() => {})
+      },
+    }),
+  )
+
+  // ==================== 4. Register Playlist Importer & QRC Lyric Converter ====================
+
+  ctx.effects.add(
+    ctx.playlistImporters.register(IMPORTER_ID, {
+      async getTracks(request, op) {
+        return authManager.withAuthRetry(op, false, (auth) =>
+          playlistApi.getPlaylistTracks(
+            request.value,
+            request.cursor,
+            Math.max(1, Math.min(100, request.limit || 100)),
+            auth,
+            op,
+          ),
+        )
+      },
+    }),
+  )
+
+  ctx.effects.add(
+    ctx.lyricConverters.register(LYRIC_CONVERTER_ID, {
+      async parse(request, op) {
+        op.signal.throwIfAborted()
+        return buildQqCrLyric({
+          track: request.track,
+          lyricRaw: request.text,
+          enableWordTiming: true,
+        })
+      },
+      async export(request, op) {
+        op.signal.throwIfAborted()
+        if (request.format === 'yrc') {
+          const yrcLines = request.document.lines.map((line) => {
+            const endMs = line.endTimeMs ?? line.startTimeMs + 3000
+            const durMs = Math.max(0, endMs - line.startTimeMs)
+            if (line.words && line.words.length > 0) {
+              const wordStr = line.words
+                .map(
+                  (w) =>
+                    `(${w.startTimeMs},${Math.max(0, w.endTimeMs - w.startTimeMs)},0)${w.text}`,
+                )
+                .join('')
+              return `[${line.startTimeMs},${durMs}]${wordStr}`
+            }
+            return `[${line.startTimeMs},${durMs}](${line.startTimeMs},${durMs},0)${line.text}`
+          })
+          return {
+            format: 'yrc',
+            text: yrcLines.join('\n'),
+            mime: 'text/plain',
+            extension: 'yrc',
+          }
+        }
+
+        if (request.format === 'lrc' || request.format === 'enhanced-lrc') {
+          const fmtTime = (ms: number) => {
+            const clamped = Math.max(0, Math.round(ms))
+            const mm = String(Math.floor(clamped / 60000)).padStart(2, '0')
+            const ss = String(Math.floor((clamped % 60000) / 1000)).padStart(2, '0')
+            const xxx = String(clamped % 1000).padStart(3, '0')
+            return `${mm}:${ss}.${xxx}`
+          }
+          const lrcLines = request.document.lines.map((line) => {
+            if (request.format === 'enhanced-lrc' && line.words && line.words.length > 0) {
+              const words = line.words
+                .map((w) => `<${fmtTime(w.startTimeMs)}>${w.text}`)
+                .join('')
+              return `[${fmtTime(line.startTimeMs)}]${words}`
+            }
+            return `[${fmtTime(line.startTimeMs)}]${line.text}`
+          })
+          return {
+            format: request.format,
+            text: lrcLines.join('\n'),
+            mime: 'text/plain',
+            extension: 'lrc',
+          }
+        }
+
+        throw new Error(`Unsupported lyric export format: ${request.format}`)
+      },
+    }),
+  )
+
+  // ==================== 5. Register Heart Sync Hook & Event Watchers ====================
+
+  if (ctx.hooks && typeof ctx.hooks.on === 'function') {
+    try {
+      ctx.effects.add(
+        ctx.hooks.on('track.like', (op) => {
+          if (!runtimeSettings.syncLikeOnHeart) return
+          const ref = op?.input?.track?.ref as ResourceRef | undefined
+          if (!ref || ref.providerId !== PROVIDER_ID || !ref.id) return
+          void syncService.enqueueHeartSync(
+            ref.id,
+            ref.data as Record<string, any> | undefined,
+            !!op.input.liked,
+            systemOperation(),
+          )
+        }),
+      )
+    } catch (error) {
+      ctx.log.warn('注册红心同步拦截 Hook 失败', {
+        message: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
+  ctx.effects.add(
+    ctx.events.on('account.changed', (event: any) => {
+      if (event?.accountId && event.accountId !== ACCOUNT_ID) return
+      recommendService.invalidate()
+      cachedUserPlaylists = []
+      cachedListeningReport = undefined
+      void ctx.entries.invalidate().catch(() => {})
+      void refreshHubState(systemOperation()).catch(() => {})
+      void refreshRecommendState(systemOperation(), true).catch(() => {})
+      void publishSettingsViewState(systemOperation()).catch(() => {})
+    }),
+  )
+
+  ctx.effects.add(
+    ctx.events.on('account.expired', (event: any) => {
+      if (event?.accountId && event.accountId !== ACCOUNT_ID) return
+      recommendService.invalidate()
+      cachedUserPlaylists = []
+      cachedListeningReport = undefined
+      void ctx.entries.invalidate().catch(() => {})
+      void refreshHubState(systemOperation()).catch(() => {})
+      void refreshRecommendState(systemOperation(), true).catch(() => {})
+      void publishSettingsViewState(systemOperation()).catch(() => {})
+    }),
+  )
+
+  interface ActivePlaybackTrackSnapshot {
+    songMid: string
+    songId: number
+    songType: number
+    title: string
+    durationMs: number
+    singerId: number
+    coSinger: string
+    info?: NormalizedTrackInfo
+  }
+
+  const recentPlaybackLookup = new Map<string, ActivePlaybackTrackSnapshot>()
+  let lastActiveTxPlayback: ActivePlaybackTrackSnapshot | null = null
+
+  const makeTrackLabelKey = (title: unknown, artist: unknown): string =>
+    `${String(title || '').trim().toLowerCase()}|${String(artist || '').trim().toLowerCase()}`
+
+  function rememberActiveTxTrack(track: ContentEntity | MusicTrack | null | undefined) {
+    if (!track || track.ref?.providerId !== PROVIDER_ID || !track.ref?.id) return
+    const songMid = String(track.ref.id).trim()
+    if (!songMid) return
+    const refData = (track.ref.data || {}) as Record<string, any>
+    const cached = catalogApi.getCachedTrack(songMid)
+    const artists = track.metadata?.artists || cached?.artists.map((a) => a.name) || []
+    const snap: ActivePlaybackTrackSnapshot = {
+      songMid,
+      songId: Number(cached?.songId || refData.songId || 0) || 0,
+      songType: Number(cached?.songType ?? refData.songType ?? 0) || 0,
+      title: String(track.title || cached?.title || songMid),
+      durationMs: Number(track.durationMs || track.metadata?.durationMs || cached?.durationMs || 0) || 0,
+      singerId: Number(cached?.artists[0]?.id || 0) || 0,
+      coSinger: String(artists[0] || refData.artistName || ''),
+      ...(cached ? { info: cached } : {}),
+    }
+    lastActiveTxPlayback = snap
+    if (recentPlaybackLookup.size >= 64) {
+      const oldest = recentPlaybackLookup.keys().next().value
+      if (oldest) recentPlaybackLookup.delete(oldest)
+    }
+    recentPlaybackLookup.set(makeTrackLabelKey(snap.title, artists.join('、')), snap)
+    recentPlaybackLookup.set(makeTrackLabelKey(snap.title, artists.join(' / ')), snap)
+    recentPlaybackLookup.set(makeTrackLabelKey(snap.title, ''), snap)
+  }
+
+  function matchPlaybackSnapshot(label: { title?: string; artist?: string } | undefined): ActivePlaybackTrackSnapshot | null {
+    if (!label) return lastActiveTxPlayback
+    const exact =
+      recentPlaybackLookup.get(makeTrackLabelKey(label.title, label.artist)) ||
+      recentPlaybackLookup.get(makeTrackLabelKey(label.title, ''))
+    if (exact) return exact
+    if (
+      lastActiveTxPlayback &&
+      (!label.title || lastActiveTxPlayback.title.trim() === String(label.title).trim())
+    ) {
+      return lastActiveTxPlayback
+    }
+    return null
+  }
+
+  async function handleTxTrackScrobble(
+    label: { title?: string; artist?: string; source?: string } | undefined,
+    playedMs: number,
+  ) {
+    if (!runtimeSettings.syncListeningHistory) return
+    if (label?.source && label.source !== PROVIDER_ID) return
+    const playedSeconds = Math.round(Number(playedMs || 0) / 1000)
+    if (playedSeconds < 5) return
+
+    const matched = matchPlaybackSnapshot(label)
+    if (!matched?.songMid) return
+
+    const op = systemOperation()
+    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+    if (!authCtx.session?.musickey) return
+
+    let info = matched.info || catalogApi.getCachedTrack(matched.songMid) || null
+    let songId = matched.songId || info?.songId || 0
+    if (songId <= 0 || !info) {
+      const detail = await authManager
+        .withAuthRetry(op, false, (auth) => catalogApi.getSongDetail(matched.songMid, auth, op))
+        .catch(() => null)
+      if (detail) {
+        info = detail
+        songId = detail.songId
+      }
+    }
+    if (songId <= 0) return
+
+    const ok = await authManager
+      .withAuthRetry(op, false, (auth) =>
+        listeningService.reportPlayDuration(
+          {
+            songMid: matched.songMid,
+            songId,
+            songType: info?.songType ?? matched.songType,
+            playedSeconds,
+            audioDurationMs: info?.durationMs || matched.durationMs || playedSeconds * 1000,
+            vkey: playbackService.getPlaybackVkey(matched.songMid),
+            singerId: info?.artists[0]?.id || matched.singerId,
+            coSinger: info?.artists[0]?.name || matched.coSinger,
+            trackInfo: info,
+          },
+          auth,
+          op,
+        ),
+      )
+      .catch(() => false)
+
+    if (ok) {
+      cachedListeningReport = undefined
+      const scrobbleStatus = listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory)
+      hubState = { ...hubState, scrobbleStatus }
+      void ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {})
+      void publishSettingsViewState(op).catch(() => {})
+    }
+  }
+
+  if (ctx.events && typeof ctx.events.on === 'function') {
+    try {
+      ctx.effects.add(
+        ctx.events.on('player.changed', (playerState: any) => {
+          rememberActiveTxTrack(playerState?.track)
+          void radioController.onPlayerStateChanged(playerState, systemOperation())
+          const nextPlaying = buildCurrentPlayingInfo(playerState?.track)
+          if (nextPlaying?.songMid !== hubState.currentPlaying?.songMid) {
+            hubState = { ...hubState, currentPlaying: nextPlaying }
+            void ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {})
+          }
+        }),
+      )
+      ctx.effects.add(
+        ctx.events.on('track.started', (event: any) => {
+          if (!runtimeSettings.syncListeningHistory || event?.track?.source !== PROVIDER_ID) return
+          const matched = matchPlaybackSnapshot(event?.track)
+          if (!matched?.songMid) return
+          const op = systemOperation()
+          void authManager
+            .getAuthContext(op, { required: false })
+            .then(async (authCtx) => {
+              if (!authCtx.session?.uin) return
+              const info =
+                matched.info ||
+                catalogApi.getCachedTrack(matched.songMid) ||
+                (await catalogApi.getSongDetail(matched.songMid, authCtx, op).catch(() => null))
+              if (info) {
+                listeningService.recordLocalRecentTrack(authCtx.session.uin, info)
+              }
+            })
+            .catch(() => {})
+        }),
+      )
+      ctx.effects.add(
+        ctx.events.on('track.finished', (event: any) => {
+          if (event?.track?.source !== PROVIDER_ID) return
+          void handleTxTrackScrobble(event?.track, Number(event?.playedMs || 0))
+        }),
+      )
+    } catch {
+      // Optional if `player.read` is not yet granted
+    }
+  }
+
+  // ==================== 6. Register Host Implicit Actions & UI Actions ====================
+
+  function registerAction<TIn = any, TOut = any>(
+    id: string,
+    handler: (input: TIn, op: OperationContext) => Promise<TOut> | TOut,
+  ) {
+    ctx.effects.add(ctx.actions.register(id, handler as any))
+  }
+
+  async function replaceAndPlayRefs(
+    rawRefs: ResourceRef[],
+    selectedRef: ResourceRef | undefined,
+    op: OperationContext,
+  ) {
+    const validRefs = rawRefs.filter(
+      (r) => r && r.providerId === PROVIDER_ID && r.kind === 'track' && typeof r.id === 'string' && r.id,
+    )
+    if (!validRefs.length) {
+      throw new Error('没有可播放的 QQ音乐歌曲')
+    }
+
+    await client.ensurePermission(PERMISSION_KEYS.PLAYER_CONTROL, op, true)
+    const missingMids: string[] = []
+    for (const r of validRefs) {
+      if (!catalogApi.getCachedTrack(r.id)) missingMids.push(r.id)
+    }
+    if (missingMids.length > 0) {
+      await authManager
+        .withAuthRetry(op, false, (auth) =>
+          catalogApi.hydrateTracksByIds(missingMids.slice(0, 100), auth, op),
+        )
+        .catch(() => [])
+    }
+
+    const entities: MusicTrack[] = []
+    for (const r of validRefs) {
+      const info = catalogApi.getCachedTrack(r.id)
+      if (info) {
+        entities.push(toMusicTrack(ctx.plugin.id, info))
+      } else {
+        const data = (r.data || {}) as Record<string, any>
+        entities.push({
+          ref: {
+            pluginId: ctx.plugin.id,
+            providerId: PROVIDER_ID,
+            kind: 'track',
+            id: r.id,
+            scope: 'provider',
+          },
+          title: String(data.title || r.id),
+          playable: true,
+          capabilities: ['music.resolve@1', 'music.lyrics@1'],
+          metadata: {
+            artists: data.artistName ? [String(data.artistName)] : [],
+          },
+        })
+      }
+    }
+
+    await radioController.stop(false, op)
+    const controlCall = { permissionKey: PERMISSION_KEYS.PLAYER_CONTROL, operation: op }
+    const target =
+      selectedRef && entities.some((e) => e.ref.id === selectedRef.id)
+        ? entities.find((e) => e.ref.id === selectedRef.id)!.ref
+        : entities[0].ref
+    await ctx.queue.replace(entities, controlCall)
+    await ctx.player.play(target, controlCall)
+    return { ok: true, count: entities.length }
+  }
+
+  // Host `musicSdk/service.ts` implicit action bridges:
+  registerAction('search.tips', async (input, op) => {
+    const query = String(input?.query || input?.keyword || '')
+    return catalogApi.getSearchTips(query, op) as unknown as JsonValue
+  })
+
+  registerAction('search.hot', async (_input, op) => {
+    return catalogApi.getHotSearch(op)
+  })
+
+  registerAction('artwork.get', async (input, op) => {
+    const song = input?.song || input?.songInfo || input || {}
+    const albumMid =
+      extractValidQqMid(song?.albumMid) ||
+      extractValidQqMid(song?.albummid) ||
+      extractValidQqMid(song?.albumId) ||
+      extractValidQqMid(song?.albumMeta?.id) ||
+      extractValidQqMid(song?.pluginResource?.data?.albumMid) ||
+      extractValidQqMid(song?.ref?.data?.albumMid) ||
+      extractValidQqMid(song?.metadata?.album?.id)
+    if (albumMid) {
+      const direct = buildAlbumCoverUrl(albumMid, 500)
+      if (direct) return direct
+    }
+    const songMid = String(
+      song?.songmid || song?.pluginResource?.id || song?.ref?.id || song?.id || '',
+    ).trim()
+    if (!songMid) return ''
+    const cached = catalogApi.getCachedTrack(songMid)
+    if (cached?.artworkUrl) return cached.artworkUrl
+    const detail = await authManager
+      .withAuthRetry(op, false, (auth) => catalogApi.getSongDetail(songMid, auth, op))
+      .catch(() => null)
+    return detail?.artworkUrl || ''
+  })
+
+  registerAction('comments.hot', async (input, op) => {
+    const song = input?.song || input?.songInfo || input
+    return authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getSongComments(
+        song,
+        'hot',
+        Number(input?.page) || 1,
+        Number(input?.limit) || 20,
+        auth,
+        op,
+      ),
+    ) as unknown as JsonValue
+  })
+
+  registerAction('comments.get', async (input, op) => {
+    const song = input?.song || input?.songInfo || input
+    return authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getSongComments(
+        song,
+        'new',
+        Number(input?.page) || 1,
+        Number(input?.limit) || 20,
+        auth,
+        op,
+      ),
+    ) as unknown as JsonValue
+  })
+
+  registerAction('album.list', async (input, op) => {
+    const song = input?.song || input?.songInfo || input || {}
+    const albumMid = String(
+      song?.albumMid ||
+        song?.albummid ||
+        song?.pluginResource?.data?.albumMid ||
+        song?.ref?.data?.albumMid ||
+        song?.metadata?.album?.id ||
+        '',
+    ).trim()
+    let targetAlbumMid = albumMid
+    if (!targetAlbumMid) {
+      const songMid = String(
+        song?.songmid || song?.pluginResource?.id || song?.ref?.id || song?.id || '',
+      ).trim()
+      if (songMid) {
+        const detail = await authManager
+          .withAuthRetry(op, false, (auth) => catalogApi.getSongDetail(songMid, auth, op))
+          .catch(() => null)
+        targetAlbumMid = detail?.albumMid || ''
+      }
+    }
+    if (!targetAlbumMid) return { list: [], total: 0 }
+    const albumData = await authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getAlbumDetail(
+        targetAlbumMid,
+        Number(input?.page) || 1,
+        Number(input?.limit) || 50,
+        auth,
+        op,
+      ),
+    )
+    if (!albumData) return { list: [], total: 0 }
+    return {
+      album: albumData.album,
+      tracks: albumData.tracks.map((info) => toMusicTrack(ctx.plugin.id, info)),
+      total: albumData.total,
+    } as unknown as JsonValue
+  })
+
+  registerAction('playlist.parse', async (input, op) => {
+    const rawUrl = String(input?.url || input?.value || '')
+    return playlistApi.resolvePlaylistIdentifier(rawUrl, op)
+  })
+
+  registerAction('library.visible', async (_input, op) => {
+    const auth = await authManager
+      .getAuthContext(op, { required: false })
+      .catch(() => ({ session: null, credential: null }))
+    return Boolean(auth.session?.musickey)
+  })
+
+  // NativeViews (`render.recommend` legacy fallback & `render.library` on `playlist-section`):
+  registerAction(
+    'render.recommend',
+    defineNativeView(async (_input, op) => {
+      const bundle = await authManager.withAuthRetry(op, false, (auth) =>
+        recommendService.getDiscoverBundle(auth, op, false),
+      )
+
+      const sections: NativeViewSection[] = []
+      if (bundle.dailyTracks.length > 0) {
+        sections.push({
+          id: 'tx-daily-30',
+          title: '今日私享 · 每日 30 首',
+          layout: 'list',
+          items: bundle.dailyTracks,
+          onPlay: 'play',
+        })
+      }
+      if (bundle.recommendedPlaylists.length > 0) {
+        sections.push({
+          id: 'tx-rec-playlists',
+          title: bundle.signedIn ? '为你推荐歌单' : '热门精选歌单',
+          layout: 'grid',
+          items: bundle.recommendedPlaylists,
+          onOpen: 'playlist.open',
+          itemActions: [{ label: '导入到本地', action: 'playlist.import.card' }],
+        })
+      }
+      if (bundle.radarTracks.length > 0) {
+        sections.push({
+          id: 'tx-radar',
+          title: bundle.radarTitle || '听歌雷达',
+          layout: 'list',
+          items: bundle.radarTracks,
+          onPlay: 'play',
+        })
+      }
+      if (bundle.newTracks.length > 0) {
+        sections.push({
+          id: 'tx-new-songs',
+          title: '新歌首发',
+          layout: 'list',
+          items: bundle.newTracks,
+          onPlay: 'play',
+        })
+      }
+
+      const primaryTracks = bundle.dailyTracks.length
+        ? bundle.dailyTracks
+        : bundle.radarTracks.length
+          ? bundle.radarTracks
+          : bundle.newTracks
+
+      return {
+        type: 'page',
+        title: 'QQ音乐推荐',
+        description: bundle.signedIn
+          ? `为 ${bundle.nickname || '你'} 定制的今日私享、听歌雷达与私人漫游`
+          : '当前为游客推荐（右上角账号菜单登录 QQ音乐后可解锁专属每日 30 首与 VIP 曲库）',
+        actions: [
+          ...(primaryTracks.length
+            ? [
+                {
+                  label: bundle.dailyTracks.length ? '播放每日 30 首' : '播放推荐歌曲',
+                  action: 'play',
+                  input: { refs: primaryTracks.map((t) => t.ref) } as unknown as JsonValue,
+                  primary: true,
+                },
+              ]
+            : []),
+          {
+            label: radioController.snapshot().active ? '退出私人漫游' : '开启私人漫游电台',
+            action: radioController.snapshot().active ? 'radio.stop' : 'radio.start',
+          },
+          { label: '雷达换一批', action: 'recommend.radarRefresh' },
+          { label: '刷新全部', action: 'recommend.refresh' },
+        ],
+        sections,
+      }
+    }),
+  )
+
+  registerAction(
+    'render.library',
+    defineNativeView(async (_input, op) => {
+      const auth = await authManager.getAuthContext(op, { required: false })
+      if (!auth.session?.musickey) {
+        return {
+          type: 'page',
+          title: '我的 QQ音乐歌单',
+          description: '从右上角账号菜单登录 QQ音乐后，这里会展示你的「我喜欢」、自建歌单与收藏歌单，并支持双向同步。',
+          actions: [
+            { label: '打开我的 QQ音乐', action: 'hub.open', primary: true },
+            { label: '粘贴链接导入歌单', action: 'playlist.import.open' },
+          ],
+          sections: [],
+        }
+      }
+
+      const all = await authManager.withAuthRetry(op, true, (authCtx) =>
+        libraryApi.listUserPlaylists(authCtx, op),
+      )
+      cachedUserPlaylists = all
+
+      const ownedEntities = all
+        .filter((p) => p.owned)
+        .map((p) => toPlaylistEntity(ctx.plugin.id, p))
+      const collectedEntities = all
+        .filter((p) => !p.owned)
+        .map((p) => toPlaylistEntity(ctx.plugin.id, p))
+
+      const sections: NativeViewSection[] = []
+      if (ownedEntities.length > 0) {
+        sections.push({
+          id: 'tx-owned-playlists',
+          title: `我喜欢与自建歌单 (${ownedEntities.length})`,
+          layout: 'grid',
+          items: ownedEntities,
+          onOpen: 'playlist.open',
+          itemActions: [{ label: '导入到本地', action: 'playlist.import.card' }],
+        })
+      }
+      if (collectedEntities.length > 0) {
+        sections.push({
+          id: 'tx-collected-playlists',
+          title: `收藏的歌单 (${collectedEntities.length})`,
+          layout: 'grid',
+          items: collectedEntities,
+          onOpen: 'playlist.open',
+          itemActions: [{ label: '导入到本地', action: 'playlist.import.card' }],
+        })
+      }
+
+      return {
+        type: 'page',
+        title: '我的 QQ音乐歌单',
+        description: `${auth.session.nickname || auth.session.uin} · 共 ${all.length} 个歌单`,
+        actions: [
+          { label: '同步我喜欢到本地', action: 'library.syncFavorites', primary: true },
+          { label: '管理歌单与同步', action: 'hub.open', input: { tab: 'library' } },
+          { label: '刷新', action: 'library.refresh' },
+        ],
+        sections,
+      }
+    }),
+  )
+
+  registerAction('recommend.state', async (_input, op) => {
+    const st = await refreshRecommendState(op, false)
+    return st as unknown as JsonValue
+  })
+
+  registerAction('recommend.refresh', async (_input, op) => {
+    recommendService.invalidate()
+    const st = await refreshRecommendState(op, true)
+    return st as unknown as JsonValue
+  })
+
+  registerAction('recommend.radarRefresh', async (_input, op) => {
+    await authManager.withAuthRetry(op, false, (auth) =>
+      recommendService.refreshRadarOnly(auth, op),
+    )
+    const st = await refreshRecommendState(op, false)
+    void ctx.ui.toast({ level: 'success', message: '已换一批听歌雷达推荐' }).catch(() => {})
+    return st as unknown as JsonValue
+  })
+
+  registerAction('library.refresh', async (_input, op) => {
+    cachedUserPlaylists = await authManager.withAuthRetry(op, true, (auth) =>
+      libraryApi.listUserPlaylists(auth, op),
+    )
+    return { count: cachedUserPlaylists.length }
+  })
+
+  registerAction('library.syncFavorites', async (input, op) => {
+    const removeStale = Boolean(input?.removeStale)
+    const result = await syncService.syncFavoritesToLocal({ removeStale }, op)
+    const msg = result.skippedRemoval
+      ? `已同步 QQ「我喜欢」：新增 ${result.addedToLocal} 首（远端分页未完全拉取，已跳过删除以保护本地收藏）`
+      : removeStale
+        ? `已镜像同步 QQ「我喜欢」：新增 ${result.addedToLocal} 首，清理 ${result.removedFromLocal} 首`
+        : `已增量同步 QQ「我喜欢」（共 ${result.remoteTotal} 首）：补入本地 ${result.addedToLocal} 首`
+    void ctx.ui.toast({ level: 'success', message: msg }).catch(() => {})
+    await refreshHubState(op, { lastSyncSummary: msg }).catch(() => {})
+    return { ...result, message: msg }
+  })
+
+  registerAction('playlist.open', async (input) => {
+    const ref: ResourceRef | undefined = input?.ref
+    const id = String(ref?.id || input?.id || '').trim()
+    if (!id) throw new Error('歌单引用无效')
+    const existingData =
+      ref?.data && typeof ref.data === 'object' && !Array.isArray(ref.data)
+        ? (ref.data as Record<string, any>)
+        : {}
+    const cover = String(input?.cover || input?.artworkUrl || existingData.artworkUrl || existingData.cover || '').trim()
+    const title = String(input?.title || input?.name || existingData.name || existingData.title || '').trim()
+    const author = String(input?.author || existingData.author || '').trim()
+    const description = String(input?.description || existingData.description || '').trim()
+    const trackCount = Number(input?.total ?? input?.trackCount ?? existingData.trackCount ?? existingData.total ?? 0) || 0
+
+    const details = {
+      ...(title ? { title } : {}),
+      ...(author ? { author } : {}),
+      ...(cover ? { cover } : {}),
+      ...(trackCount > 0 ? { total: trackCount } : {}),
+      ...(description ? { description } : {}),
+    }
+
+    const targetRef: ResourceRef = {
+      pluginId: ctx.plugin.id,
+      providerId: PROVIDER_ID,
+      kind: 'playlist',
+      id,
+      ...(ref?.connectionId ? { connectionId: ref.connectionId } : {}),
+      data: {
+        ...existingData,
+        id,
+        ...(input?.dirId ? { dirId: Number(input.dirId) } : {}),
+        ...(input?.isFavoriteDir !== undefined ? { isFavoriteDir: Boolean(input.isFavoriteDir) } : {}),
+        ...(title ? { name: title, title } : {}),
+        ...(cover ? { artworkUrl: cover, cover } : {}),
+        ...(author ? { author } : {}),
+        ...(description ? { description } : {}),
+        ...(trackCount > 0 ? { trackCount, total: trackCount } : {}),
+      },
+    }
+    await ctx.ui.navigation.open({
+      page: 'playlist',
+      ref: targetRef,
+      ...details,
+      details,
+    } as any)
+    return null
+  })
+
+  registerAction('playlist.import.open', async () => {
+    await ctx.ui.playlistImport.open({
+      importerId: IMPORTER_ID,
+      title: '导入 QQ音乐歌单',
+    })
+    return null
+  })
+
+  registerAction('playlist.import.card', async (input, op) => {
+    const ref: ResourceRef | undefined = input?.ref
+    const id = String(ref?.id || input?.id || '').trim()
+    if (!id) throw new Error('歌单 ID 无效')
+    if (id === 'dir:201') {
+      const res = await syncService.pullQqPlaylistToCeru('dir:201', undefined, 'QQ音乐我喜欢', op)
+      if (!res.cancelled) {
+        void ctx.ui
+          .toast({ level: 'success', message: `已导入「我喜欢」${res.added} 首歌曲` })
+          .catch(() => {})
+      }
+      return null
+    }
+    await ctx.ui.playlistImport.open({
+      importerId: IMPORTER_ID,
+      initialValue: id,
+      title: '导入 QQ音乐歌单',
+    })
+    return null
+  })
+
+  registerAction('play', async (input, op) => {
+    const refs: ResourceRef[] = Array.isArray(input?.refs)
+      ? input.refs
+      : input?.ref
+        ? [input.ref]
+        : []
+    await replaceAndPlayRefs(refs, input?.ref, op)
+    return null
+  })
+
+  registerAction('radio.start', async (input, op) => {
+    const mode = input?.mode === 'current' ? 'current' : 'guess'
+    return radioController.start(mode, op) as unknown as JsonValue
+  })
+
+  registerAction('radio.stop', async (input, op) => {
+    const restore = input?.restore !== false && input?.restoreQueue !== false
+    const res = await radioController.stop(restore, op)
+    void ctx.ui
+      .toast({
+        level: 'info',
+        message: res.restored ? '已退出私人漫游，原播放列表已还原' : '已退出私人漫游电台',
+      })
+      .catch(() => {})
+    return res as unknown as JsonValue
+  })
+
+  registerAction('radio.status', () => {
+    return radioController.snapshot() as unknown as JsonValue
+  })
+
+  // LoginModal.vue actions:
+  registerAction('login.state', async () => {
+    await publishLoginModalState({})
+    return loginCustomState as unknown as JsonValue
+  })
+
+  registerAction('login.switchChannel', async (input, op) => {
+    const ch = input?.channel === 'wx' ? 'wx' : input?.channel === 'cookie' ? 'cookie' : 'qq'
+    if (ch === 'cookie') {
+      activeQrChallenge = null
+      await publishLoginModalState({
+        channel: 'cookie',
+        status: 'waiting',
+        message: '请粘贴 Cookie 或 JSON 凭据',
+      })
+      return { ok: true, channel: 'cookie' }
+    }
+    await initChallengeForChannel(ch, op)
+    return { ok: true, channel: ch }
+  })
+
+  registerAction('login.refreshQr', async (_input, op) => {
+    const ch = loginCustomState.channel === 'wx' ? 'wx' : 'qq'
+    await initChallengeForChannel(ch, op)
+    return { ok: true, channel: ch }
+  })
+
+  registerAction('login.submitCookie', async (input, op) => {
+    const parsed = parseUserCookieInput(String(input?.cookie || ''))
+    const verified = await authManager.enrichProfileAndVip(parsed, null, op)
+    pendingCookieCredential = authManager.stageLoginSession(verified)
+    return {
+      ok: true,
+      message: `验证成功：${verified.nickname || verified.uin}，正在写入账号保险箱…`,
+    }
+  })
+
+  // MusicHubDrawer.vue & SettingsView.vue actions:
+  registerAction('hub.open', async (input, op) => {
+    const rawTab = input?.tab === 'sync' ? 'library' : input?.tab
+    const tab: HubViewState['activeTab'] = ['explore', 'report', 'library', 'settings'].includes(rawTab)
+      ? rawTab
+      : hubState.activeTab
+    await refreshHubState(op, { activeTab: tab, openSeq: Date.now() }, { interactive: true })
+    await ctx.ui.pages.open('hub')
+    return null
+  })
+
+  registerAction('hub.openCurrentTrack', async (_input, op) => {
+    const refreshed = await refreshHubState(
+      op,
+      { activeTab: 'explore', openSeq: Date.now() },
+      { interactive: true },
+    )
+    const cur = refreshed.currentPlaying
+    if (cur?.artistMid || cur?.artistName) {
+      const artistKey = (cur.artistMid || cur.artistName.split('/')[0] || '').trim()
+      const detail = artistKey
+        ? await authManager
+            .withAuthRetry(op, false, (auth) =>
+              catalogApi.getArtistDetail(artistKey, 30, auth, op),
+            )
+            .catch(() => null)
+        : null
+      if (detail) {
+        await refreshHubState(
+          op,
+          {
+            activeTab: 'explore',
+            openSeq: Date.now(),
+            albumDetail: undefined,
+            artistDetail: {
+              artist: detail.artist,
+              topTracks: detail.topTracks.map((t) => toSerializedHubTrack(ctx.plugin.id, t)),
+              albums: detail.albums,
+            },
+          },
+          { interactive: true },
+        )
+      }
+    }
+    await ctx.ui.pages.open('hub')
+    return null
+  })
+
+  registerAction('hub.state', async (input, op) => {
+    const patch: Partial<HubViewState> = {}
+    if (['explore', 'report', 'library', 'settings'].includes(input?.activeTab)) {
+      patch.activeTab = input.activeTab
+    }
+    if (input?.resetExplore) {
+      patch.artistDetail = undefined
+      patch.albumDetail = undefined
+      patch.searchResults = undefined
+    }
+    const st = await refreshHubState(op, patch, { interactive: true })
+    return st as unknown as JsonValue
+  })
+
+  registerAction('hub.refreshReport', async (_input, op) => {
+    const report = await authManager.withAuthRetry(op, true, (auth) =>
+      listeningService.fetchListeningReport(auth, op),
+    )
+    cachedListeningReport = report
+    const st = await refreshHubState(
+      op,
+      { activeTab: 'report', listeningReport: report },
+      { interactive: true },
+    )
+    return st as unknown as JsonValue
+  })
+
+  registerAction('hub.loadProfileCard', async (input, op) => {
+    if (input?.clear && cachedListeningReport) {
+      cachedListeningReport = { ...cachedListeningReport, activeProfileDetail: undefined }
+      await refreshHubState(op, { listeningReport: cachedListeningReport })
+      return { ok: true }
+    }
+    const cardId = String(input?.cardId || '').trim()
+    const card = cachedListeningReport?.profileCards.find((c) => c.id === cardId)
+    if (!card) throw new Error('未找到对应的听歌排行卡片')
+    const detail = await authManager.withAuthRetry(op, true, (auth) =>
+      listeningService.fetchProfileCardDetail(card, auth, op),
+    )
+    if (cachedListeningReport) {
+      cachedListeningReport = {
+        ...cachedListeningReport,
+        activeProfileDetail: detail,
+      }
+    }
+    await refreshHubState(op, { activeTab: 'report', listeningReport: cachedListeningReport })
+    return { ok: true, count: detail.tracks.length }
+  })
+
+  registerAction('hub.searchArtistsAlbums', async (input, op) => {
+    const keyword = String(input?.query || '').trim()
+    if (!keyword) return null
+    const res = await catalogApi.searchArtistsAndAlbums(keyword, op)
+    await refreshHubState(op, {
+      activeTab: 'explore',
+      artistDetail: undefined,
+      albumDetail: undefined,
+      searchResults: {
+        keyword,
+        artists: res.artists,
+        albums: res.albums,
+      },
+    })
+    return { artists: res.artists.length, albums: res.albums.length }
+  })
+
+  registerAction('hub.exploreArtist', async (input, op) => {
+    const key = String(input?.singerMid || '').trim()
+    if (!key) throw new Error('歌手标识不能为空')
+    const detail = await authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getArtistDetail(key, 30, auth, op),
+    )
+    if (!detail) throw new Error(`未找到歌手「${key}」的信息`)
+    await refreshHubState(op, {
+      activeTab: 'explore',
+      albumDetail: undefined,
+      artistDetail: {
+        artist: detail.artist,
+        topTracks: detail.topTracks.map((t) => toSerializedHubTrack(ctx.plugin.id, t)),
+        albums: detail.albums,
+      },
+    })
+    return { ok: true, name: detail.artist.name }
+  })
+
+  registerAction('hub.exploreAlbum', async (input, op) => {
+    const albumMid = String(input?.albumMid || '').trim()
+    if (!albumMid) throw new Error('专辑标识不能为空')
+    const detail = await authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getAlbumDetail(albumMid, 1, 100, auth, op),
+    )
+    if (!detail) throw new Error('未找到对应专辑详情')
+    await refreshHubState(op, {
+      activeTab: 'explore',
+      albumDetail: {
+        album: detail.album,
+        tracks: detail.tracks.map((t) => toSerializedHubTrack(ctx.plugin.id, t)),
+      },
+    })
+    return { ok: true, title: detail.album.title }
+  })
+
+  registerAction('hub.playTracks', async (input, op) => {
+    const refs: ResourceRef[] = Array.isArray(input?.refs) ? input.refs : []
+    return replaceAndPlayRefs(refs, input?.selectedRef, op)
+  })
+
+  registerAction('hub.pullPlaylistToLocal', async (input, op) => {
+    const playlistId = String(input?.playlistId || '').trim()
+    const name = String(input?.name || '').trim()
+    const res = await syncService.pullQqPlaylistToCeru(playlistId, undefined, name || undefined, op)
+    if (res.cancelled) {
+      return { cancelled: true, message: '已取消导入目标选择' }
+    }
+    const msg = `已同步「${res.playlistName}」到澜音歌单：新增 ${res.added} 首（跳过重复 ${res.skipped} 首）`
+    await refreshHubState(op, { lastSyncSummary: msg })
+    return { ...res, message: msg }
+  })
+
+  registerAction('hub.pushLocalToQq', async (input, op) => {
+    const localPlaylistId = String(input?.localPlaylistId || '').trim()
+    const localLocation: 'local' | 'cloud' = input?.localLocation === 'cloud' ? 'cloud' : 'local'
+    if (!localPlaylistId) throw new Error('请选择要推送的澜音歌单')
+
+    const res = await syncService.pushCeruPlaylistToQq(
+      { id: localPlaylistId, location: localLocation },
+      {
+        dirId: input?.targetDirId ? Number(input.targetDirId) : undefined,
+        tid: input?.targetTid ? Number(input.targetTid) : undefined,
+        name: input?.targetName ? String(input.targetName) : undefined,
+        createNewName: input?.createNewName ? String(input.createNewName) : undefined,
+      },
+      op,
+    )
+    cachedUserPlaylists = await authManager
+      .withAuthRetry(op, true, (auth) => libraryApi.listUserPlaylists(auth, op))
+      .catch(() => cachedUserPlaylists)
+
+    const msg =
+      `已推送 ${res.pushedCount} 首 QQ音乐曲目至「${res.targetName}」` +
+      (res.skippedNonTx > 0 ? `（已自动忽略 ${res.skippedNonTx} 首非 tx 音源歌曲）` : '')
+    void ctx.ui.toast({ level: 'success', message: msg }).catch(() => {})
+    await refreshHubState(op, { qqPlaylists: cachedUserPlaylists, lastSyncSummary: msg })
+    return { ...res, message: msg }
+  })
+
+  registerAction('hub.createQqPlaylist', async (input, op) => {
+    const name = String(input?.name || '').trim()
+    const created = await authManager.withAuthRetry(op, true, (auth) =>
+      libraryApi.createOwnedPlaylist(name, auth, op),
+    )
+    cachedUserPlaylists = await authManager
+      .withAuthRetry(op, true, (auth) => libraryApi.listUserPlaylists(auth, op))
+      .catch(() => [created, ...cachedUserPlaylists])
+    await refreshHubState(op, { qqPlaylists: cachedUserPlaylists })
+    return { ok: true, playlist: created } as unknown as JsonValue
+  })
+
+  registerAction('hub.deleteQqPlaylist', async (input, op) => {
+    const dirId = Number(input?.dirId || 0)
+    await authManager.withAuthRetry(op, true, (auth) =>
+      libraryApi.deleteOwnedPlaylist(dirId, auth, op),
+    )
+    cachedUserPlaylists = await authManager
+      .withAuthRetry(op, true, (auth) => libraryApi.listUserPlaylists(auth, op))
+      .catch(() => cachedUserPlaylists.filter((p) => p.dirId !== dirId))
+    await refreshHubState(op, { qqPlaylists: cachedUserPlaylists })
+    return { ok: true }
+  })
+
+  registerAction('hub.updateSettings', async (input, op) => {
+    const next: PluginRuntimeSettings = { ...runtimeSettings }
+    for (const key of [
+      'syncLikeOnHeart',
+      'syncListeningHistory',
+      'allowTrialFallback',
+      'preferEncryptedLossless',
+      'enableQrcWordTiming',
+      'enableTranslation',
+      'enableRomanization',
+    ] as const) {
+      if (typeof input?.[key] === 'boolean') {
+        next[key] = input[key]
+      }
+    }
+    runtimeSettings = next
+    await ctx.storage.set(STORAGE_SETTINGS_KEY, runtimeSettings as unknown as JsonValue)
+    await refreshHubState(op)
+    await publishSettingsViewState(op)
+    return { ok: true, settings: runtimeSettings } as unknown as JsonValue
+  })
+
+  registerAction('settings.state', async (_input, op) => {
+    const st = await publishSettingsViewState(op)
+    return st as unknown as JsonValue
+  })
+
+  // ==================== 7. Register Host AI Agent Tools (`provides.aiTools`) ====================
+
+  ctx.effects.add(
+    ctx.aiTools.register<{ section?: 'all' | 'daily' | 'radar' | 'new' | 'hot'; limit?: number }>(
+      'ai.daily',
+      async (input, op): Promise<JsonValue> => {
+        op.signal.throwIfAborted()
+        const section = input.section || 'all'
+        const limit = Math.max(1, Math.min(30, input.limit || 10))
+
+        if (section === 'hot') {
+          const hotKeywords = await catalogApi.getHotSearch(op)
+          return {
+            providerId: PROVIDER_ID,
+            section: 'hot',
+            hotKeywords: hotKeywords.slice(0, limit),
+          } as unknown as JsonValue
+        }
+
+        const bundle = await authManager.withAuthRetry(op, false, (auth) =>
+          recommendService.getDiscoverBundle(auth, op, false),
+        )
+        const summarizeTracks = (list: MusicTrack[]) =>
+          list.slice(0, limit).map((t) => ({
+            providerId: PROVIDER_ID,
+            songMid: t.ref.id,
+            title: t.title,
+            artists: t.metadata.artists,
+            album: t.metadata.album?.title || '',
+          }))
+
+        return {
+          providerId: PROVIDER_ID,
+          signedIn: bundle.signedIn,
+          ...(section === 'all' || section === 'daily'
+            ? { daily30: summarizeTracks(bundle.dailyTracks) }
+            : {}),
+          ...(section === 'all' || section === 'radar'
+            ? { radarTitle: bundle.radarTitle, radar: summarizeTracks(bundle.radarTracks) }
+            : {}),
+          ...(section === 'all' || section === 'new'
+            ? { newReleases: summarizeTracks(bundle.newTracks) }
+            : {}),
+        } as unknown as JsonValue
+      },
+    ),
+  )
+
+  ctx.effects.add(
+    ctx.aiTools.register<{ action?: 'start' | 'stop' | 'status'; mode?: 'guess' | 'current' }>(
+      'ai.radio',
+      async (input, op): Promise<JsonValue> => {
+        op.signal.throwIfAborted()
+        const act = input.action || 'start'
+        if (act === 'status') {
+          return radioController.snapshot() as unknown as JsonValue
+        }
+        if (act === 'stop') {
+          return (await radioController.stop(true, op)) as unknown as JsonValue
+        }
+        const snap = await radioController.start(
+          input.mode === 'current' ? 'current' : 'guess',
+          op,
+        )
+        return snap as unknown as JsonValue
+      },
+    ),
+  )
+
+  ctx.effects.add(
+    ctx.aiTools.register<{ keyword: string; limit?: number }>(
+      'ai.artist',
+      async (input, op): Promise<JsonValue> => {
+        op.signal.throwIfAborted()
+        const limit = Math.max(1, Math.min(30, input.limit || 10))
+        const detail = await authManager.withAuthRetry(op, false, (auth) =>
+          catalogApi.getArtistDetail(input.keyword, limit, auth, op),
+        )
+        if (!detail) {
+          return { found: false, keyword: input.keyword } as unknown as JsonValue
+        }
+        return {
+          found: true,
+          providerId: PROVIDER_ID,
+          artist: {
+            mid: detail.artist.mid,
+            name: detail.artist.name,
+            songCount: detail.artist.songCount || detail.topTracks.length,
+            albumCount: detail.artist.albumCount || detail.albums.length,
+            description: (detail.artist.description || '').slice(0, 400),
+          },
+          topTracks: detail.topTracks.slice(0, limit).map((t) => ({
+            providerId: PROVIDER_ID,
+            songMid: t.songMid,
+            title: t.title,
+            artists: t.artists.map((a: QqArtistSummary | { name: string }) => a.name),
+            album: t.albumTitle,
+          })),
+          albums: detail.albums.slice(0, 10).map((a: QqAlbumSummary) => ({
+            albumMid: a.mid,
+            title: a.title,
+            releaseDate: a.releaseDate || '',
+          })),
+        } as unknown as JsonValue
+      },
+    ),
+  )
+
+  ctx.effects.add(
+    ctx.aiTools.register<{ removeStale?: boolean }>('ai.syncLikes', async (input, op) => {
+      op.signal.throwIfAborted()
+      const res = await syncService.syncFavoritesToLocal(
+        { removeStale: Boolean(input.removeStale) },
+        op,
+      )
+      return res as unknown as JsonValue
+    }),
+  )
+
+  ctx.effects.add(
+    ctx.aiTools.register<{ limit?: number }>('ai.listeningReport', async (input, op) => {
+      op.signal.throwIfAborted()
+      const limit = Math.max(1, Math.min(30, Number(input?.limit) || 10))
+      const report = await authManager.withAuthRetry(op, true, (auth) =>
+        listeningService.fetchListeningReport(auth, op),
+      )
+      cachedListeningReport = report
+      const summarize = (list: HubSerializedTrack[]) =>
+        list.slice(0, limit).map((t) => ({
+          providerId: PROVIDER_ID,
+          songMid: t.id,
+          title: t.title,
+          artist: t.artist,
+          album: t.albumTitle,
+        }))
+      return {
+        providerId: PROVIDER_ID,
+        scrobbleSyncEnabled: runtimeSettings.syncListeningHistory,
+        scrobbleStatus: listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory),
+        todayListenMinutes: Math.round(report.todayListenSeconds / 60) || report.reportListenMinutes,
+        todayListenSeconds: report.todayListenSeconds,
+        levelName: report.levelName || null,
+        consecutiveDays: report.consecutiveDays,
+        totalDays: report.totalDays,
+        personaName: report.personaName || null,
+        musicAge: report.musicAge ?? null,
+        musicMood: report.musicMood || null,
+        tasteScore: report.tasteScore ?? null,
+        topArtistName: report.topArtistName || null,
+        recentTracks: summarize(report.recentTracks),
+        dayTracks: summarize(report.dayTracks),
+        weekTracks: summarize(report.weekTracks),
+      } as unknown as JsonValue
+    }),
+  )
+
+  ctx.effects.add(() => {
+    void radioController.stop(false).catch(() => {})
+  })
+})

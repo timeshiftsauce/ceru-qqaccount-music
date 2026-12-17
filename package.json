@@ -1,0 +1,32 @@
+{
+  "name": "ceru-qqaccount-music",
+  "version": "1.0.0",
+  "description": "澜音 (CeruMusic) v3 QQ音乐全功能插件：支持 QQ/微信扫码与 Cookie 登录自动续期、6 大维度歌单分类广场、排行榜、搜索与四分类联想、8 档音质播放与 QMCv2 臻品母带实时解密、QRC 逐字歌词/译文/罗马音、歌曲评论、每日 30 首/雷达/私人漫游电台、歌单导入与红心/歌单双向同步、歌手/专辑中心及小酱 AI 技能。",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "dev": "ceru-plugin dev",
+    "build": "ceru-plugin build",
+    "typecheck": "ceru-plugin typecheck",
+    "validate": "ceru-plugin validate dist/plugin.js",
+    "preview": "ceru-plugin preview dist/plugin.js",
+    "check:compat": "ceru-plugin check-compat",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@shiqianjiang/ceru-plugin-sdk": "^3.2.0"
+  },
+  "devDependencies": {
+    "@shiqianjiang/ceru-plugin-cli": "^3.2.0",
+    "@types/node": "^22.0.0",
+    "lucide-vue-next": "^1.0.0",
+    "prettier": "^3.6.2",
+    "tdesign-vue-next": "1.15.4",
+    "typescript": "~5.9.3",
+    "vue": "^3.5.21"
+  },
+  "engines": {
+    "node": ">=22.12.0"
+  }
+}

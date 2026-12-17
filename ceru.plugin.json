@@ -1,0 +1,519 @@
+{
+  "manifest": {
+    "manifestVersion": 3,
+    "id": "ceru.qq-account",
+    "name": "QQ音乐",
+    "version": "1.0.0",
+    "author": "CeruMusic",
+    "license": "MIT",
+    "description": "澜音 v3 QQ音乐全功能插件（音源 ID: tx）：支持 QQ/微信扫码与 Cookie 登录自动续期、Apple Music 风格「现在就听」推荐与私人漫游电台、6 大维度 64+ 歌单分类广场、巅峰榜排行榜、搜索与分类联想、8 档音质与 QMCv2 臻品母带实时流解密、QRC 逐字歌词/译文/罗马音、热门/最新评论、红心与歌单双向同步、歌手/专辑中心及小酱 AI 扩展工具。",
+    "homepage": "https://github.com/timeshiftsauce/ceru-qqaccount-music",
+    "dataSchemas": {
+      "config": 1,
+      "state": 1
+    },
+    "engines": {
+      "hostApi": "^3.2.0",
+      "logicRuntime": "ceru-js@1"
+    },
+    "entry": {
+      "logic": {
+        "module": "logic.main"
+      },
+      "views": [
+        {
+          "id": "login",
+          "kind": "component",
+          "module": "view.login",
+          "title": "登录 QQ音乐",
+          "presentation": {
+            "kind": "modal",
+            "size": 420
+          }
+        },
+        {
+          "id": "recommend",
+          "kind": "component",
+          "module": "view.recommend",
+          "title": "现在就听"
+        },
+        {
+          "id": "library",
+          "kind": "native",
+          "module": "render.library",
+          "title": "我的 QQ音乐歌单"
+        },
+        {
+          "id": "hub",
+          "kind": "component",
+          "module": "view.hub",
+          "title": "我的 QQ音乐",
+          "presentation": {
+            "kind": "drawer",
+            "placement": "right",
+            "size": 720
+          }
+        },
+        {
+          "id": "settings",
+          "kind": "component",
+          "module": "view.settings",
+          "title": "QQ音乐设置"
+        }
+      ]
+    },
+    "provides": {
+      "providers": [
+        {
+          "id": "tx",
+          "name": "QQ音乐",
+          "protocols": [
+            "music.search@1",
+            "music.resolve@1",
+            "music.lyrics@1",
+            "music.playlists@1",
+            "music.charts@1"
+          ],
+          "qualities": [
+            "128k",
+            "192k",
+            "320k",
+            "flac",
+            "hires",
+            "atmos",
+            "atmos_plus",
+            "master"
+          ],
+          "icon": {
+            "kind": "host",
+            "name": "platform.tx"
+          },
+          "connectionMode": "multiple"
+        }
+      ],
+      "accounts": [
+        {
+          "id": "tx",
+          "title": "QQ音乐账号",
+          "icon": {
+            "kind": "host",
+            "name": "platform.tx"
+          },
+          "multiple": true,
+          "loginMethods": [
+            "qrcode",
+            "form"
+          ],
+          "capabilities": [
+            "profile",
+            "history"
+          ],
+          "providers": [
+            "tx"
+          ],
+          "view": "login"
+        }
+      ],
+      "importers": [
+        {
+          "id": "tx-playlist",
+          "title": "QQ音乐",
+          "providerId": "tx",
+          "description": "粘贴 QQ 音乐歌单链接、分享文本/短链或歌单 ID，完整分页导入曲目",
+          "placeholder": "歌单链接或歌单 ID（如 https://y.qq.com/n/ryqq/playlist/7707261125）",
+          "instructions": [
+            "支持 y.qq.com / i.y.qq.com / c6.y.qq.com 歌单链接或纯数字歌单 ID",
+            "公开歌单免登录即可导入；私密或个人专属歌单请先登录对应 QQ 音乐账号"
+          ],
+          "examples": [
+            {
+              "label": "网页歌单链接",
+              "value": "https://y.qq.com/n/ryqq/playlist/7707261125"
+            },
+            {
+              "label": "纯数字歌单 ID",
+              "value": "7707261125"
+            }
+          ]
+        }
+      ],
+      "lyricConverters": [
+        {
+          "id": "tx-qrc",
+          "title": "QQ音乐 QRC 逐字歌词解析器",
+          "formats": [
+            "qrc"
+          ]
+        }
+      ],
+      "actions": [
+        { "id": "search.tips", "title": "QQ音乐分类搜索联想" },
+        { "id": "search.hot", "title": "QQ音乐热搜榜" },
+        { "id": "artwork.get", "title": "获取歌曲高清封面" },
+        { "id": "comments.hot", "title": "获取歌曲热门评论" },
+        { "id": "comments.get", "title": "获取歌曲最新评论" },
+        { "id": "album.list", "title": "获取歌曲所属专辑曲目" },
+        { "id": "playlist.parse", "title": "解析 QQ音乐歌单链接" },
+        { "id": "library.visible", "title": "判断歌单分区是否可见" },
+        { "id": "render.recommend", "title": "渲染 QQ音乐推荐页" },
+        { "id": "render.library", "title": "渲染我的 QQ音乐歌单" },
+        { "id": "recommend.state", "title": "读取现在就听推荐数据" },
+        { "id": "recommend.refresh", "title": "刷新推荐内容" },
+        { "id": "recommend.radarRefresh", "title": "听歌雷达换一批" },
+        { "id": "library.refresh", "title": "刷新个人歌单" },
+        { "id": "library.syncFavorites", "title": "同步 QQ音乐我喜欢到本地" },
+        { "id": "playlist.open", "title": "打开 QQ音乐歌单" },
+        { "id": "playlist.import.open", "title": "打开 QQ音乐歌单导入窗口" },
+        { "id": "playlist.import.card", "title": "导入选中歌单到本地" },
+        { "id": "play", "title": "播放选中歌曲或列表" },
+        { "id": "radio.start", "title": "开启私人漫游电台" },
+        { "id": "radio.stop", "title": "退出私人漫游电台" },
+        { "id": "radio.status", "title": "读取私人漫游电台状态" },
+        { "id": "login.state", "title": "读取扫码弹窗状态" },
+        { "id": "login.switchChannel", "title": "切换 QQ / 微信扫码通道" },
+        { "id": "login.refreshQr", "title": "刷新登录二维码" },
+        { "id": "login.submitCookie", "title": "提交 Cookie 凭据登录" },
+        { "id": "hub.open", "title": "打开我的 QQ音乐", "view": "hub" },
+        { "id": "hub.openCurrentTrack", "title": "查看当前歌曲歌手与专辑" },
+        { "id": "hub.state", "title": "读取我的 QQ音乐状态" },
+        { "id": "hub.refreshReport", "title": "刷新 QQ音乐听歌报告与时长" },
+        { "id": "hub.loadProfileCard", "title": "查看听歌排行档案曲目" },
+        { "id": "hub.exploreArtist", "title": "查询歌手主页详情" },
+        { "id": "hub.exploreAlbum", "title": "查询专辑完整曲目" },
+        { "id": "hub.searchArtistsAlbums", "title": "搜索歌手与专辑" },
+        { "id": "hub.playTracks", "title": "播放歌曲列表" },
+        { "id": "hub.pullPlaylistToLocal", "title": "同步 QQ歌单到澜音歌单" },
+        { "id": "hub.pushLocalToQq", "title": "推送澜音歌单曲目到 QQ歌单" },
+        { "id": "hub.createQqPlaylist", "title": "在 QQ音乐新建自建歌单" },
+        { "id": "hub.deleteQqPlaylist", "title": "删除 QQ音乐自建歌单" },
+        { "id": "hub.updateSettings", "title": "更新插件偏好设置" },
+        { "id": "settings.state", "title": "读取插件偏好设置" }
+      ],
+      "aiTools": [
+        {
+          "id": "ai.daily",
+          "name": "tx_daily_recommend",
+          "title": "获取 QQ音乐个性化推荐与热搜",
+          "description": "获取 QQ音乐（tx）每日 30 首今日私享、听歌雷达推荐、新歌首发或热搜词。",
+          "risk": "read",
+          "confirmation": "auto",
+          "examples": [
+            "看看我今天的 QQ 音乐每日 30 首推荐有什么歌",
+            "帮我从 QQ 音乐听歌雷达抽 10 首推荐歌曲"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "section": {
+                "type": "string",
+                "enum": ["all", "daily", "radar", "new", "hot"],
+                "default": "all",
+                "description": "推荐板块：all(综合)、daily(每日30首)、radar(听歌雷达)、new(新歌首发)、hot(热搜榜)"
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "default": 10,
+                "description": "每个板块返回的曲目数量上限"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "id": "ai.radio",
+          "name": "tx_personal_radio",
+          "title": "控制 QQ音乐私人漫游电台",
+          "description": "开启、查询或退出 QQ音乐（tx）猜你喜欢/相似歌曲私人漫游电台（播到末尾自动续歌，退出可还原原队列）。",
+          "risk": "mutate",
+          "confirmation": "auto",
+          "examples": [
+            "开启 QQ 音乐私人漫游电台",
+            "退出 QQ 音乐私人电台并恢复刚才的播放队列"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "action": {
+                "type": "string",
+                "enum": ["start", "stop", "status"],
+                "default": "start",
+                "description": "操作类型：start(开台播放)、stop(退出并还原原队列)、status(查询电台状态)"
+              },
+              "mode": {
+                "type": "string",
+                "enum": ["guess", "current"],
+                "default": "guess",
+                "description": "电台模式：guess(猜你喜欢个性化电台)、current(以当前正在播放的歌曲为种子漫游相似歌曲)"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "id": "ai.artist",
+          "name": "tx_artist_explore",
+          "title": "探索 QQ音乐歌手代表作与专辑",
+          "description": "按歌手姓名或 singerMid 查询歌手在 QQ音乐的简介、热门单曲代表作与专辑列表。",
+          "risk": "read",
+          "confirmation": "auto",
+          "examples": [
+            "查一下周杰伦在 QQ 音乐的热门代表作和专辑",
+            "列出陶喆在 QQ 音乐的前 10 首热门歌曲"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "keyword": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100,
+                "description": "歌手名称或 singerMid"
+              },
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "default": 10,
+                "description": "返回热门单曲数量"
+              }
+            },
+            "required": ["keyword"],
+            "additionalProperties": false
+          }
+        },
+        {
+          "id": "ai.syncLikes",
+          "name": "tx_sync_favorites",
+          "title": "同步 QQ音乐我喜欢到本地我的喜欢",
+          "description": "将当前已登录 QQ音乐账号的「我喜欢」收藏列表与澜音本地「我的喜欢」歌单双向/镜像对齐。",
+          "risk": "mutate",
+          "confirmation": "confirm",
+          "examples": [
+            "把我的 QQ 音乐我喜欢同步到澜音本地我的喜欢"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "removeStale": {
+                "type": "boolean",
+                "default": false,
+                "description": "是否同时移除本地已不在 QQ 音乐我喜欢中的 tx 歌曲（默认仅增量补齐，安全不删歌）"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        {
+          "id": "ai.listeningReport",
+          "name": "tx_listening_report",
+          "title": "获取 QQ音乐听歌报告、今日时长与最近播放",
+          "description": "查询当前登录 QQ音乐（tx）账号的今日听歌时长、音力值等级、听歌报告音乐画像、常听榜单与云端最近播放记录。",
+          "risk": "read",
+          "confirmation": "auto",
+          "examples": [
+            "看看我在 QQ 音乐今天的听歌时长和听歌报告",
+            "查一下我最近在 QQ 音乐常听的歌"
+          ],
+          "inputSchema": {
+            "type": "object",
+            "properties": {
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 30,
+                "default": 10,
+                "description": "返回的最近播放或常听曲目数量上限"
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      ],
+      "aiSkills": [
+        {
+          "id": "tx-assistant",
+          "name": "QQ音乐智能选曲与同步助手",
+          "description": "当用户提到 QQ 音乐日推、今日私享、听歌雷达、QQ 私人电台、听歌报告与时长、查询歌手热门歌/专辑或同步 QQ 音乐喜欢时激活。",
+          "resource": "./skills/qqmusic-assistant/SKILL.md",
+          "triggers": ["QQ音乐", "今日私享", "听歌雷达", "QQ电台", "同步QQ喜欢", "听歌报告", "听歌时长"],
+          "examples": [
+            "开启 QQ 音乐私人漫游电台",
+            "看看我在 QQ 音乐今天的听歌时长和听歌报告"
+          ],
+          "tools": [
+            "tx_daily_recommend",
+            "tx_personal_radio",
+            "tx_artist_explore",
+            "tx_sync_favorites",
+            "tx_listening_report"
+          ]
+        }
+      ]
+    },
+    "uses": {
+      "permissions": [
+        {
+          "key": "tx.network",
+          "name": "network.request",
+          "reason": "直连 QQ 音乐官方接口完成登录、搜索、歌单分类、排行榜、QRC 逐字歌词、评论、听歌报告与播放地址解析"
+        },
+        {
+          "key": "tx.credential",
+          "name": "credentials.use",
+          "reason": "使用所选登录账号凭据访问 QQ 音乐个人歌单、每日推荐、听歌报告、听歌时长同步及会员高音质曲库",
+          "scope": {
+            "origins": [
+              "https://u.y.qq.com",
+              "https://stat6.y.qq.com"
+            ]
+          }
+        },
+        {
+          "key": "tx.stream",
+          "name": "streams.transform",
+          "reason": "在插件沙盒中对 SVIP 臻品母带 (.mflac) 与加密无损音频流执行实时 QMCv2 流式解密（支持任意拖动进度）"
+        },
+        {
+          "key": "tx.player.control",
+          "name": "player.control",
+          "reason": "点击推荐页、歌手专辑中心或开启私人漫游电台时更新播放队列并发起播放"
+        },
+        {
+          "key": "tx.player.read",
+          "name": "player.read",
+          "reason": "读取播放进度与结束事件以将听歌记录和时长实时同步回 QQ 音乐，同时支持歌手专辑自动定位与私人漫游电台续歌"
+        },
+        {
+          "key": "tx.library.read",
+          "name": "library.read",
+          "optional": true,
+          "reason": "读取澜音本地/云歌单与「我的喜欢」，用于双向同步 QQ 音乐收藏及自建歌单"
+        },
+        {
+          "key": "tx.library.write",
+          "name": "library.write",
+          "optional": true,
+          "reason": "将 QQ 音乐「我喜欢」或个人歌单同步写入澜音本地/云歌单"
+        },
+        {
+          "key": "tx.library.delete",
+          "name": "library.delete",
+          "optional": true,
+          "reason": "在开启严格镜像同步时，清理本地「我的喜欢」中已在 QQ 音乐取消收藏的曲目"
+        },
+        {
+          "key": "tx.library.intercept",
+          "name": "library.intercept",
+          "optional": true,
+          "reason": "在播放器或列表中点击红心时，实时将 QQ 音乐歌曲同步收藏/取消收藏到 QQ 音乐「我喜欢」"
+        }
+      ]
+    },
+    "ui": {
+      "pages": [
+        {
+          "id": "recommend",
+          "title": "现在就听",
+          "mount": "home-tab",
+          "view": "recommend",
+          "order": 0,
+          "when": {
+            "selectedSource": "tx"
+          },
+          "icon": {
+            "kind": "host",
+            "name": "platform.tx"
+          }
+        },
+        {
+          "id": "library",
+          "title": "QQ音乐歌单",
+          "mount": "playlist-section",
+          "view": "library",
+          "order": 0,
+          "when": {
+            "predicate": "library.visible"
+          }
+        },
+        {
+          "id": "hub",
+          "title": "我的 QQ音乐",
+          "mount": "sidebar",
+          "group": "discover",
+          "view": "hub",
+          "order": 25,
+          "when": {
+            "selectedSource": "tx"
+          },
+          "icon": {
+            "kind": "host",
+            "name": "platform.tx"
+          }
+        },
+        {
+          "id": "settings",
+          "title": "QQ音乐",
+          "mount": "settings",
+          "view": "settings"
+        }
+      ],
+      "homeSections": [
+        {
+          "id": "tx-playlists",
+          "title": "歌单",
+          "kind": "playlists",
+          "providerIds": [
+            "tx"
+          ],
+          "icon": {
+            "kind": "host",
+            "name": "library"
+          },
+          "order": 10
+        },
+        {
+          "id": "tx-charts",
+          "title": "排行榜",
+          "kind": "charts",
+          "providerIds": [
+            "tx"
+          ],
+          "icon": {
+            "kind": "host",
+            "name": "chart"
+          },
+          "order": 20
+        }
+      ],
+      "menus": [
+        {
+          "id": "tx-playlist-import",
+          "slot": "playlist.import",
+          "title": "导入 QQ音乐歌单",
+          "description": "粘贴 QQ 音乐歌单链接、分享文本或歌单 ID 导入完整曲目",
+          "commandId": "playlist.import.open"
+        }
+      ]
+    }
+  },
+  "config": {
+    "syncLikeOnHeart": true,
+    "syncListeningHistory": true,
+    "allowTrialFallback": false,
+    "preferEncryptedLossless": true,
+    "enableQrcWordTiming": true,
+    "enableTranslation": true,
+    "enableRomanization": true
+  },
+  "framework": "vue",
+  "entries": {
+    "logic.main": "src/index.ts",
+    "view.login": "src/views/LoginModal.vue",
+    "view.recommend": "src/views/DiscoverRecommendView.vue",
+    "view.hub": "src/views/MusicHubDrawer.vue",
+    "view.settings": "src/views/SettingsView.vue"
+  },
+  "output": "dist/plugin.js"
+}
