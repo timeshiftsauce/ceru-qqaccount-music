@@ -1488,4 +1488,298 @@ test('7. Regression: ListenReportSvr 7012s Unit Conversion, JSON-IPC favorites.l
   }
 })
 
+test('8. Real-Vault-Credential Scrobble Origin Isolation, ListeningMusicReport, Pause Checkpoint Delta Dedup & Cross-Restart Recent Persistence', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+  const capturedStatPayloads = []
+  const capturedActiveReports = []
+  let serverTodayLT = 0
+
+  // Real QR/OAuth session (`cookieOverridden: false`) bound to a vault credential handle (`cred-real-u-y-qq`)
+  const realVaultSession = {
+    connectionId: 'conn-real-1',
+    credentialId: 'cred-real-u-y-qq',
+    uin: '1008688',
+    encryptUin: 'oK65oK457e-l',
+    musickey: 'Q_H_L_63realVaultSessionKey',
+    loginType: 2,
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 60,
+    keyExpiresIn: 259200,
+    nickname: '澜音云同步测试用户',
+    vipLevel: 'SVIP',
+    cookieOverridden: false,
+    updatedAt: Date.now(),
+  }
+
+  const syntheticSongRaw = {
+    id: 97773,
+    mid: '0039MnYb0qxYhV',
+    name: '晴天',
+    title: '晴天',
+    interval: 269,
+    singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+    album: { id: 8220, mid: '000MkMni19ClKG', name: '叶惠美' },
+  }
+
+  const makeMockHttpHandler = () => async (req) => {
+    // Exact replica of CeruMusic Desktop `AccountController.authorizeRequest` (`controller.ts:135`):
+    // Vault credential handles are strictly bound to `https://u.y.qq.com`!
+    if (req.credential) {
+      const origin = new URL(req.url).origin
+      if (origin !== 'https://u.y.qq.com') {
+        throw new Error('此账号凭据不可用于请求地址')
+      }
+    }
+
+    if (req.url === 'https://stat6.y.qq.com/android/fcgi-bin/imusic_tj') {
+      assert.equal(req.credential, undefined, 'stat6.y.qq.com must NEVER receive u.y.qq.com-bound credential')
+      assert.match(String(req.headers?.Cookie || ''), /qm_keyst=Q_H_L_63realVaultSessionKey/)
+      capturedStatPayloads.push({ headers: req.headers, xml: String(req.body || '') })
+
+      const compressed = deflateSync(Buffer.from(JSON.stringify({ code: 0, msg: '' }), 'utf8'))
+      const out = new Uint8Array(5 + compressed.length)
+      out.set(compressed, 5)
+      return {
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+        body: out.buffer,
+      }
+    }
+
+    if (req.url.includes('u.y.qq.com/cgi-bin/music')) {
+      const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+      const mod = parsed?.req_0?.module
+      const method = parsed?.req_0?.method
+
+      if (mod === 'music.richFlag.listening' && method === 'ListeningMusicReport') {
+        assert.equal(req.credential?.id, 'cred-real-u-y-qq')
+        assert.equal(typeof parsed.req_0.param.pauseFlag, 'boolean', 'pauseFlag must preserve boolean type')
+        capturedActiveReports.push(parsed.req_0.param)
+        return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: {} } } }
+      }
+      if (mod === 'music.getSession.session' && method === 'GetSession') {
+        return {
+          status: 200,
+          headers: {},
+          body: { code: 0, req_0: { code: 0, data: { session: { uid: 'uid-real-88', sid: 'sid-real-88' } } } },
+        }
+      }
+      if (mod === 'music.pf_song_detail_svr' && method === 'get_song_detail_yqq') {
+        return {
+          status: 200,
+          headers: {},
+          body: { code: 0, req_0: { code: 0, data: { track_info: syntheticSongRaw } } },
+        }
+      }
+      if (mod === 'music.soundPower.SoundPowerSvr' && method === 'QueryLevelDetailPage') {
+        return {
+          status: 200,
+          headers: {},
+          body: {
+            code: 0,
+            req_0: {
+              code: 0,
+              data: {
+                todayLT: serverTodayLT,
+                medalNum: 6,
+                powerInfo: { level: 5, name: 'S5', value: 4200, nextValue: 6000 },
+              },
+            },
+          },
+        }
+      }
+      if (mod === 'music.individuation.ListenReportSvr' && method === 'GetListenReportHome') {
+        return {
+          status: 200,
+          headers: {},
+          body: {
+            code: 0,
+            req_0: {
+              code: 0,
+              data: {
+                reportDate: '20261216',
+                userInfo: { nick: '澜音云同步测试用户' },
+                consecutiveDays: 3,
+                totalDays: 300,
+                listenTime: { enable: true, listenTimeMin: 1800, durationchart: [] },
+              },
+            },
+          },
+        }
+      }
+      if (mod === 'music.individuation.ListenReportSvr' && method === 'GetOverview') {
+        return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: {} } } }
+      }
+      if (mod === 'music.individuation.UserMusicProfileSvr' && method === 'GetUserMusicProfileList') {
+        return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { rows: [] } } } }
+      }
+      if (mod === 'music.musichallSong.RecentPlayList' && method === 'GetRecentPlayList') {
+        // Simulate cloud GetRecentPlayList lag (empty list) to prove local persisted recent tracks survive restart!
+        return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { songlist: [] } } } }
+      }
+      if (mod === 'music.musicasset.PlaylistBaseRead' || mod === 'music.musicasset.PlaylistFavRead') {
+        return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { v_playlist: [] } } } }
+      }
+      if (mod === 'music.srfDissInfo.DissInfo') {
+        return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { songnum: 0, songlist: [] } } } }
+      }
+    }
+    return null
+  }
+
+  const serviceOverrides = {
+    'credentials.get': async (data) => {
+      if (data?.connectionId === 'conn-real-1') {
+        return { kind: 'credential', id: 'cred-real-u-y-qq' }
+      }
+      return null
+    },
+  }
+
+  const harness1 = await createPluginHarness(
+    code,
+    { syncListeningHistory: true },
+    {
+      simulateElectronJsonIpc: true,
+      initialAccountConnection: { connectionId: 'conn-real-1', expired: false },
+      initialStorage: [['tx.sessions.v1', { list: [realVaultSession] }]],
+      serviceOverrides,
+      httpHandler: makeMockHttpHandler(),
+    },
+  )
+
+  const trackPayload = {
+    ref: {
+      pluginId: 'ceru.qq-account',
+      providerId: 'tx',
+      kind: 'track',
+      id: '0039MnYb0qxYhV',
+      data: { songId: 97773, songType: 0, artistName: '周杰伦' },
+    },
+    title: '晴天',
+    durationMs: 269000,
+    metadata: { artists: ['周杰伦'] },
+  }
+
+  let savedStorageEntries = []
+  try {
+    // 1. Start playback via host `player.changed` (`status: 'playing'`, as emitted by CeruMusic `PluginHostBridge.vue`)
+    await harness1.emitHostEvent('player.changed', {
+      status: 'playing',
+      positionMs: 0,
+      durationMs: 269000,
+      track: trackPayload,
+    })
+
+    for (let i = 0; i < 30 && capturedActiveReports.length === 0; i++) {
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.equal(capturedActiveReports.length, 1, 'Must report active play start via ListeningMusicReport')
+    assert.equal(capturedActiveReports[0].songmid, '0039MnYb0qxYhV')
+    assert.equal(capturedActiveReports[0].pauseFlag, false)
+
+    // 2. Simulate user seeking forward 0 -> 100s (must NOT count skipped 100s!), then listening 16 real seconds (100s -> 116s)
+    await harness1.emitHostEvent('player.changed', {
+      status: 'playing',
+      positionMs: 100_000,
+      durationMs: 269_000,
+      track: trackPayload,
+    })
+    for (let sec = 1; sec <= 16; sec++) {
+      await harness1.emitHostEvent('player.progress', {
+        positionMs: 100_000 + sec * 1000,
+        durationMs: 269_000,
+      })
+    }
+
+    // 3. Pause playback -> must send `ListeningMusicReport(pauseFlag: true)` AND checkpoint-flush 16s to `stat6.y.qq.com`!
+    await harness1.emitHostEvent('player.changed', {
+      status: 'paused',
+      positionMs: 116_000,
+      durationMs: 269_000,
+      track: trackPayload,
+    })
+
+    for (let i = 0; i < 30 && (capturedStatPayloads.length < 1 || capturedActiveReports.length < 2); i++) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    assert.equal(capturedActiveReports.length, 2, 'Must report pause state via ListeningMusicReport')
+    assert.equal(capturedActiveReports[1].pauseFlag, true)
+    assert.equal(capturedStatPayloads.length, 1, 'Pause after >=15s must checkpoint-flush to stat6.y.qq.com')
+    assert.match(capturedStatPayloads[0].xml, /time="16"/)
+    assert.match(capturedStatPayloads[0].xml, /play_duration_mi="16000"/)
+
+    // 4. Even while Tencent `SoundPowerSvr.todayLT` is still 0 (cache lag), `hub.refreshReport` reflects 16s immediately
+    const hubMid = await harness1.core.invokeAction('hub.refreshReport', {})
+    assert.equal(hubMid.scrobbleStatus.lastError, undefined)
+    assert.equal(hubMid.scrobbleStatus.sessionReportedCount, 1)
+    assert.equal(hubMid.scrobbleStatus.sessionReportedSeconds, 16)
+    assert.equal(hubMid.listeningReport.todayListenSeconds, 16)
+    assert.equal(hubMid.listeningReport.recentTracks[0]?.id, '0039MnYb0qxYhV')
+
+    // 5. Finish track with 46s total played -> must report ONLY the remaining 30s delta (`countTrack: false`)!
+    await harness1.emitHostEvent('track.finished', {
+      track: { title: '晴天', artist: '周杰伦', source: 'tx' },
+      playedMs: 46_000,
+      completed: true,
+    })
+
+    for (let i = 0; i < 30 && capturedStatPayloads.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 40))
+    }
+    assert.equal(capturedStatPayloads.length, 2, 'Track finish must flush remaining delta to stat6.y.qq.com')
+    assert.match(capturedStatPayloads[1].xml, /time="30"/)
+    assert.match(capturedStatPayloads[1].xml, /play_duration_mi="30000"/)
+
+    const hubBeforeCatchup = await harness1.core.invokeAction('hub.refreshReport', {})
+    assert.equal(hubBeforeCatchup.scrobbleStatus.sessionReportedCount, 1, 'Same song must count as 1 track')
+    assert.equal(hubBeforeCatchup.scrobbleStatus.sessionReportedSeconds, 46)
+    assert.equal(hubBeforeCatchup.listeningReport.todayListenSeconds, 46)
+
+    // Once Tencent's `todayLT` cache catches up to 46s, `reconcileTodaySeconds` must absorb it without double-counting
+    serverTodayLT = 46
+    const hubAfterCatchup = await harness1.core.invokeAction('hub.refreshReport', {})
+    assert.equal(hubAfterCatchup.listeningReport.todayListenSeconds, 46, 'Must not double-count once todayLT catches up')
+
+    assert.ok(harness1.storageMap.has('tx.recentPlays.v1'), 'Recent plays must be persisted in ctx.storage')
+    savedStorageEntries = [...harness1.storageMap.entries()]
+  } finally {
+    await harness1.dispose()
+  }
+
+  // 6. Boot a brand-new plugin harness (simulating CeruMusic desktop restart) with `GetRecentPlayList` returning `[]`
+  const harness2 = await createPluginHarness(
+    code,
+    { syncListeningHistory: true },
+    {
+      simulateElectronJsonIpc: true,
+      initialAccountConnection: { connectionId: 'conn-real-1', expired: false },
+      initialStorage: savedStorageEntries,
+      serviceOverrides,
+      httpHandler: makeMockHttpHandler(),
+    },
+  )
+  try {
+    const hubAfterRestart = await harness2.core.invokeAction('hub.refreshReport', {})
+    assert.equal(
+      hubAfterRestart.listeningReport.recentTracks[0]?.id,
+      '0039MnYb0qxYhV',
+      'Persisted recent tracks in tx.recentPlays.v1 must survive CeruMusic restart',
+    )
+
+    const historyAfterRestart = await harness2.sandbox.invoke(
+      'account',
+      'tx',
+      'history.list',
+      [{ account: { id: 'conn-real-1', credential: { id: 'cred-real-u-y-qq' } }, request: { limit: 20 } }],
+      new AbortController().signal,
+      'op-restart-history',
+    )
+    assertContentPage(historyAfterRestart)
+    assert.equal(historyAfterRestart.items[0]?.ref.id, '0039MnYb0qxYhV')
+  } finally {
+    await harness2.dispose()
+  }
+})
+
+
 

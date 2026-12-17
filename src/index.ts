@@ -310,14 +310,15 @@ export default definePlugin(async (ctx) => {
 
     if (!signedIn) {
       cachedListeningReport = undefined
-    } else if (
-      (patch?.activeTab ?? hubState.activeTab) === 'report' &&
-      !cachedListeningReport &&
-      patch?.listeningReport === undefined
-    ) {
-      cachedListeningReport = await authManager
-        .withAuthRetry(op, false, (a) => listeningService.fetchListeningReport(a, op))
-        .catch(() => undefined)
+    } else if ((patch?.activeTab ?? hubState.activeTab) === 'report') {
+      if (patch?.listeningReport === undefined) {
+        await flushActiveListeningCheckpoint(op, 10).catch(() => {})
+      }
+      if (!cachedListeningReport && patch?.listeningReport === undefined) {
+        cachedListeningReport = await authManager
+          .withAuthRetry(op, false, (a) => listeningService.fetchListeningReport(a, op))
+          .catch(() => undefined)
+      }
     }
 
     const localPlaylists = await syncService
@@ -390,6 +391,9 @@ export default definePlugin(async (ctx) => {
           )
         },
         async resolve(resource, quality, op) {
+          if (runtimeSettings.syncListeningHistory) {
+            void client.ensurePermission(PERMISSION_KEYS.PLAYER_READ, op, true).catch(() => false)
+          }
           return authManager.withAuthRetry(op, false, (auth) =>
             playbackService.resolveTrack(resource, quality, runtimeSettings, auth, op),
           )
@@ -885,46 +889,78 @@ export default definePlugin(async (ctx) => {
     songId: number
     songType: number
     title: string
+    artist: string
     durationMs: number
     singerId: number
     coSinger: string
     info?: NormalizedTrackInfo
   }
 
+  interface LiveListeningSession {
+    songMid: string
+    title: string
+    artist: string
+    durationMs: number
+    lastPositionMs: number
+    lastSampleAt: number
+    isPlaying: boolean
+    accumulatedMs: number
+    reportedSeconds: number
+    countedTrack: boolean
+    activeReportSent: boolean
+    lastPauseReported: boolean
+  }
+
   const recentPlaybackLookup = new Map<string, ActivePlaybackTrackSnapshot>()
+  const snapshotByMid = new Map<string, ActivePlaybackTrackSnapshot>()
   let lastActiveTxPlayback: ActivePlaybackTrackSnapshot | null = null
+  let liveSession: LiveListeningSession | null = null
 
   const makeTrackLabelKey = (title: unknown, artist: unknown): string =>
     `${String(title || '').trim().toLowerCase()}|${String(artist || '').trim().toLowerCase()}`
 
-  function rememberActiveTxTrack(track: ContentEntity | MusicTrack | null | undefined) {
-    if (!track || track.ref?.providerId !== PROVIDER_ID || !track.ref?.id) return
+  function rememberActiveTxTrack(track: ContentEntity | MusicTrack | null | undefined): ActivePlaybackTrackSnapshot | null {
+    if (!track || track.ref?.providerId !== PROVIDER_ID || !track.ref?.id) return null
     const songMid = String(track.ref.id).trim()
-    if (!songMid) return
+    if (!songMid) return null
     const refData = (track.ref.data || {}) as Record<string, any>
     const cached = catalogApi.getCachedTrack(songMid)
     const artists = track.metadata?.artists || cached?.artists.map((a) => a.name) || []
+    const artistJoined = artists.join(' / ') || String(refData.artistName || '')
     const snap: ActivePlaybackTrackSnapshot = {
       songMid,
       songId: Number(cached?.songId || refData.songId || 0) || 0,
       songType: Number(cached?.songType ?? refData.songType ?? 0) || 0,
       title: String(track.title || cached?.title || songMid),
+      artist: artistJoined,
       durationMs: Number(track.durationMs || track.metadata?.durationMs || cached?.durationMs || 0) || 0,
       singerId: Number(cached?.artists[0]?.id || 0) || 0,
       coSinger: String(artists[0] || refData.artistName || ''),
       ...(cached ? { info: cached } : {}),
     }
     lastActiveTxPlayback = snap
-    if (recentPlaybackLookup.size >= 64) {
+    if (snapshotByMid.size >= 128) {
+      const oldestMid = snapshotByMid.keys().next().value
+      if (oldestMid) snapshotByMid.delete(oldestMid)
+    }
+    snapshotByMid.set(songMid, snap)
+    if (recentPlaybackLookup.size >= 128) {
       const oldest = recentPlaybackLookup.keys().next().value
       if (oldest) recentPlaybackLookup.delete(oldest)
     }
     recentPlaybackLookup.set(makeTrackLabelKey(snap.title, artists.join('、')), snap)
     recentPlaybackLookup.set(makeTrackLabelKey(snap.title, artists.join(' / ')), snap)
     recentPlaybackLookup.set(makeTrackLabelKey(snap.title, ''), snap)
+    return snap
   }
 
-  function matchPlaybackSnapshot(label: { title?: string; artist?: string } | undefined): ActivePlaybackTrackSnapshot | null {
+  function matchPlaybackSnapshot(
+    label: { title?: string; artist?: string } | undefined,
+    explicitSongMid?: string,
+  ): ActivePlaybackTrackSnapshot | null {
+    if (explicitSongMid && snapshotByMid.has(explicitSongMid)) {
+      return snapshotByMid.get(explicitSongMid)!
+    }
     if (!label) return lastActiveTxPlayback
     const exact =
       recentPlaybackLookup.get(makeTrackLabelKey(label.title, label.artist)) ||
@@ -939,25 +975,10 @@ export default definePlugin(async (ctx) => {
     return null
   }
 
-  async function handleTxTrackScrobble(
-    label: { title?: string; artist?: string; source?: string } | undefined,
-    playedMs: number,
-  ) {
-    if (!runtimeSettings.syncListeningHistory) return
-    if (label?.source && label.source !== PROVIDER_ID) return
-    const playedSeconds = Math.round(Number(playedMs || 0) / 1000)
-    if (playedSeconds < 5) return
-
-    const matched = matchPlaybackSnapshot(label)
-    if (!matched?.songMid) return
-
-    const op = systemOperation()
-    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
-      session: null,
-      credential: null,
-    }))
-    if (!authCtx.session?.musickey) return
-
+  async function resolveTrackInfoAndId(
+    matched: ActivePlaybackTrackSnapshot,
+    op: OperationContext,
+  ): Promise<{ info: NormalizedTrackInfo | null; songId: number }> {
     let info = matched.info || catalogApi.getCachedTrack(matched.songMid) || null
     let songId = matched.songId || info?.songId || 0
     if (songId <= 0 || !info) {
@@ -967,9 +988,76 @@ export default definePlugin(async (ctx) => {
       if (detail) {
         info = detail
         songId = detail.songId
+        matched.info = detail
+        matched.songId = detail.songId
       }
     }
+    return { info, songId }
+  }
+
+  async function syncActiveListeningToCloud(
+    songMid: string,
+    pauseFlag: boolean,
+    positionMs: number,
+    durationMs: number,
+  ): Promise<void> {
+    if (!runtimeSettings.syncListeningHistory || !songMid) return
+    const matched = matchPlaybackSnapshot(undefined, songMid)
+    if (!matched) return
+    const op = systemOperation()
+    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+    if (!authCtx.session?.musickey) return
+
+    const { info, songId } = await resolveTrackInfoAndId(matched, op)
+    if (info && authCtx.session.uin) {
+      listeningService.recordLocalRecentTrack(authCtx.session.uin, info)
+    }
     if (songId <= 0) return
+
+    await authManager
+      .withAuthRetry(op, false, (auth) =>
+        listeningService.reportActiveListeningState(
+          {
+            songMid: matched.songMid,
+            songId,
+            songType: info?.songType ?? matched.songType,
+            pauseFlag,
+            durationMs: durationMs || info?.durationMs || matched.durationMs || 0,
+            positionMs,
+            trackInfo: info,
+          },
+          auth,
+          op,
+        ),
+      )
+      .catch(() => false)
+  }
+
+  async function handleTxTrackScrobble(
+    label: { title?: string; artist?: string; source?: string } | undefined,
+    playedMs: number,
+    options?: { explicitSongMid?: string; countTrack?: boolean },
+  ): Promise<boolean> {
+    if (!runtimeSettings.syncListeningHistory) return false
+    if (label?.source && label.source !== PROVIDER_ID) return false
+    const playedSeconds = Math.round(Number(playedMs || 0) / 1000)
+    if (playedSeconds < 5) return false
+
+    const matched = matchPlaybackSnapshot(label, options?.explicitSongMid)
+    if (!matched?.songMid) return false
+
+    const op = systemOperation()
+    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+    if (!authCtx.session?.musickey) return false
+
+    const { info, songId } = await resolveTrackInfoAndId(matched, op)
+    if (songId <= 0) return false
 
     const ok = await authManager
       .withAuthRetry(op, false, (auth) =>
@@ -984,6 +1072,7 @@ export default definePlugin(async (ctx) => {
             singerId: info?.artists[0]?.id || matched.singerId,
             coSinger: info?.artists[0]?.name || matched.coSinger,
             trackInfo: info,
+            countTrack: options?.countTrack !== false,
           },
           auth,
           op,
@@ -991,20 +1080,192 @@ export default definePlugin(async (ctx) => {
       )
       .catch(() => false)
 
+    const scrobbleStatus = listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory)
+    hubState = { ...hubState, scrobbleStatus }
+    void ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {})
+    void publishSettingsViewState(op).catch(() => {})
+
     if (ok) {
       cachedListeningReport = undefined
-      const scrobbleStatus = listeningService.getScrobbleStatus(runtimeSettings.syncListeningHistory)
-      hubState = { ...hubState, scrobbleStatus }
-      void ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {})
-      void publishSettingsViewState(op).catch(() => {})
     }
+    return ok
+  }
+
+  async function flushSessionDuration(
+    targetSession: LiveListeningSession,
+    totalPlayedMsOverride?: number,
+    minDeltaSeconds = 5,
+  ): Promise<boolean> {
+    if (!runtimeSettings.syncListeningHistory) return false
+    const effectiveTotalMs = Math.max(
+      targetSession.accumulatedMs,
+      Number(totalPlayedMsOverride || 0),
+    )
+    const targetTotalSec = Math.round(effectiveTotalMs / 1000)
+    const deltaSeconds = targetTotalSec - targetSession.reportedSeconds
+    if (deltaSeconds < minDeltaSeconds) return false
+
+    const countTrack = !targetSession.countedTrack
+    targetSession.reportedSeconds += deltaSeconds
+    targetSession.countedTrack = true
+
+    const ok = await handleTxTrackScrobble(
+      {
+        title: targetSession.title,
+        artist: targetSession.artist,
+        source: PROVIDER_ID,
+      },
+      deltaSeconds * 1000,
+      {
+        explicitSongMid: targetSession.songMid,
+        countTrack,
+      },
+    )
+
+    if (!ok) {
+      targetSession.reportedSeconds = Math.max(0, targetSession.reportedSeconds - deltaSeconds)
+      if (countTrack && targetSession.reportedSeconds === 0) {
+        targetSession.countedTrack = false
+      }
+    }
+    return ok
+  }
+
+  function sampleLiveSessionPosition(posMs: number, durMs: number, now: number) {
+    if (!liveSession || !Number.isFinite(posMs) || posMs < 0) return
+    if (durMs > 0) liveSession.durationMs = durMs
+
+    // Detect single-track repeat loop restart (`lastPositionMs > 30s` -> `posMs < 5s`)
+    if (
+      liveSession.lastPositionMs > 30_000 &&
+      posMs < 5_000 &&
+      liveSession.accumulatedMs >= 15_000
+    ) {
+      const completedLoopSnapshot: LiveListeningSession = { ...liveSession }
+      liveSession.accumulatedMs = 0
+      liveSession.reportedSeconds = 0
+      liveSession.countedTrack = false
+      liveSession.lastPositionMs = posMs
+      liveSession.lastSampleAt = now
+      void flushSessionDuration(completedLoopSnapshot, undefined, 5)
+      return
+    }
+
+    if (liveSession.isPlaying) {
+      const wallElapsed = Math.max(0, now - liveSession.lastSampleAt)
+      const posAdvance = posMs - liveSession.lastPositionMs
+      if (posAdvance > 0 && posAdvance <= wallElapsed * 1.6 + 2000) {
+        liveSession.accumulatedMs += Math.min(posAdvance, wallElapsed + 1000)
+      }
+    }
+    liveSession.lastPositionMs = posMs
+    liveSession.lastSampleAt = now
+  }
+
+  async function flushActiveListeningCheckpoint(
+    op: OperationContext,
+    minDeltaSeconds = 10,
+  ): Promise<void> {
+    if (!liveSession || !runtimeSettings.syncListeningHistory) return
+    const permStatus = (await ctx.permissions.query({ key: PERMISSION_KEYS.PLAYER_READ })).status
+    if (permStatus === 'granted') {
+      const st = await ctx.player
+        .getState({ permissionKey: PERMISSION_KEYS.PLAYER_READ, operation: op })
+        .catch(() => null)
+      if (
+        st?.track?.ref?.providerId === PROVIDER_ID &&
+        st.track.ref.id === liveSession.songMid &&
+        typeof st.positionMs === 'number'
+      ) {
+        sampleLiveSessionPosition(st.positionMs, Number(st.durationMs || 0), Date.now())
+      }
+    }
+    await flushSessionDuration(liveSession, undefined, minDeltaSeconds)
   }
 
   if (ctx.events && typeof ctx.events.on === 'function') {
     try {
       ctx.effects.add(
         ctx.events.on('player.changed', (playerState: any) => {
-          rememberActiveTxTrack(playerState?.track)
+          const track = playerState?.track
+          const isTx = track?.ref?.providerId === PROVIDER_ID && Boolean(track?.ref?.id)
+          const isPlaying =
+            playerState?.status === 'playing' || playerState?.playing === true
+          const posMs = Math.max(0, Number(playerState?.positionMs) || 0)
+          const durMs = Math.max(
+            0,
+            Number(playerState?.durationMs || track?.durationMs || track?.metadata?.durationMs) || 0,
+          )
+          const now = Date.now()
+
+          // If switching away from an active `tx` track before `track.finished` arrived (e.g. before `player.read` grant), flush it!
+          if (liveSession && (!isTx || String(track.ref.id).trim() !== liveSession.songMid)) {
+            const departing = liveSession
+            liveSession = null
+            if (departing.isPlaying) {
+              const tailMs = Math.min(5500, Math.max(0, now - departing.lastSampleAt))
+              const maxRemaining =
+                departing.durationMs > departing.lastPositionMs
+                  ? departing.durationMs - departing.lastPositionMs
+                  : tailMs
+              departing.accumulatedMs += Math.min(tailMs, maxRemaining)
+            }
+            void flushSessionDuration(departing, undefined, 5)
+          }
+
+          if (isTx) {
+            const snap = rememberActiveTxTrack(track)
+            const songMid = String(track.ref.id).trim()
+            if (snap && (!liveSession || liveSession.songMid !== songMid)) {
+              liveSession = {
+                songMid,
+                title: snap.title,
+                artist: snap.artist,
+                durationMs: durMs || snap.durationMs,
+                lastPositionMs: posMs,
+                lastSampleAt: now,
+                isPlaying,
+                accumulatedMs: 0,
+                reportedSeconds: 0,
+                countedTrack: false,
+                activeReportSent: isPlaying,
+                lastPauseReported: !isPlaying,
+              }
+              if (isPlaying && runtimeSettings.syncListeningHistory) {
+                void syncActiveListeningToCloud(songMid, false, posMs, durMs || snap.durationMs)
+              }
+            } else if (liveSession && liveSession.songMid === songMid) {
+              const wasPlaying = liveSession.isPlaying
+              sampleLiveSessionPosition(posMs, durMs, now)
+              liveSession.isPlaying = isPlaying
+
+              if (wasPlaying && !isPlaying) {
+                if (!liveSession.lastPauseReported && runtimeSettings.syncListeningHistory) {
+                  liveSession.lastPauseReported = true
+                  void syncActiveListeningToCloud(
+                    songMid,
+                    true,
+                    posMs,
+                    liveSession.durationMs,
+                  )
+                }
+                // Checkpoint-flush unreported listening duration when user pauses after >= 15s
+                void flushSessionDuration(liveSession, undefined, 15)
+              } else if (!wasPlaying && isPlaying) {
+                liveSession.lastPauseReported = false
+                liveSession.activeReportSent = true
+                if (runtimeSettings.syncListeningHistory) {
+                  void syncActiveListeningToCloud(
+                    songMid,
+                    false,
+                    posMs,
+                    liveSession.durationMs,
+                  )
+                }
+              }
+            }
+          }
+
           void radioController.onPlayerStateChanged(playerState, systemOperation())
           const nextPlaying = buildCurrentPlayingInfo(playerState?.track)
           if (nextPlaying?.songMid !== hubState.currentPlaying?.songMid) {
@@ -1014,29 +1275,39 @@ export default definePlugin(async (ctx) => {
         }),
       )
       ctx.effects.add(
+        ctx.events.on('player.progress', (progress: any) => {
+          if (!liveSession) return
+          const posMs = Number(progress?.positionMs)
+          const durMs = Number(progress?.durationMs || 0)
+          if (Number.isFinite(posMs) && posMs >= 0) {
+            sampleLiveSessionPosition(posMs, durMs, Date.now())
+          }
+        }),
+      )
+      ctx.effects.add(
         ctx.events.on('track.started', (event: any) => {
           if (!runtimeSettings.syncListeningHistory || event?.track?.source !== PROVIDER_ID) return
           const matched = matchPlaybackSnapshot(event?.track)
           if (!matched?.songMid) return
-          const op = systemOperation()
-          void authManager
-            .getAuthContext(op, { required: false })
-            .then(async (authCtx) => {
-              if (!authCtx.session?.uin) return
-              const info =
-                matched.info ||
-                catalogApi.getCachedTrack(matched.songMid) ||
-                (await catalogApi.getSongDetail(matched.songMid, authCtx, op).catch(() => null))
-              if (info) {
-                listeningService.recordLocalRecentTrack(authCtx.session.uin, info)
-              }
-            })
-            .catch(() => {})
+          if (liveSession && liveSession.songMid === matched.songMid && liveSession.activeReportSent) {
+            return
+          }
+          if (liveSession && liveSession.songMid === matched.songMid) {
+            liveSession.activeReportSent = true
+          }
+          void syncActiveListeningToCloud(matched.songMid, false, 0, matched.durationMs)
         }),
       )
       ctx.effects.add(
         ctx.events.on('track.finished', (event: any) => {
           if (event?.track?.source !== PROVIDER_ID) return
+          const matched = matchPlaybackSnapshot(event?.track)
+          if (liveSession && matched?.songMid === liveSession.songMid) {
+            const finishing = liveSession
+            liveSession = null
+            void flushSessionDuration(finishing, Number(event?.playedMs || 0), 5)
+            return
+          }
           void handleTxTrackScrobble(event?.track, Number(event?.playedMs || 0))
         }),
       )
@@ -1630,6 +1901,7 @@ export default definePlugin(async (ctx) => {
   })
 
   registerAction('hub.refreshReport', async (_input, op) => {
+    await flushActiveListeningCheckpoint(op, 5).catch(() => {})
     const report = await authManager.withAuthRetry(op, true, (auth) =>
       listeningService.fetchListeningReport(auth, op),
     )
@@ -1934,6 +2206,7 @@ export default definePlugin(async (ctx) => {
   ctx.effects.add(
     ctx.aiTools.register<{ limit?: number }>('ai.listeningReport', async (input, op) => {
       op.signal.throwIfAborted()
+      await flushActiveListeningCheckpoint(op, 5).catch(() => {})
       const limit = Math.max(1, Math.min(30, Number(input?.limit) || 10))
       const report = await authManager.withAuthRetry(op, true, (auth) =>
         listeningService.fetchListeningReport(auth, op),

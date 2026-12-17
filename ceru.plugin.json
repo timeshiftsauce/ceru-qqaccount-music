@@ -362,11 +362,10 @@
         {
           "key": "tx.credential",
           "name": "credentials.use",
-          "reason": "使用所选登录账号凭据访问 QQ 音乐个人歌单、每日推荐、听歌报告、听歌时长同步及会员高音质曲库",
+          "reason": "使用所选登录账号凭据访问 QQ 音乐个人歌单、每日推荐、听歌报告、正在听状态同步及会员高音质曲库",
           "scope": {
             "origins": [
-              "https://u.y.qq.com",
-              "https://stat6.y.qq.com"
+              "https://u.y.qq.com"
             ]
           }
         },

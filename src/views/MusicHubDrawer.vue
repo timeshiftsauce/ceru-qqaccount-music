@@ -1160,15 +1160,18 @@ onMounted(async () => {
                   }}
                 </div>
                 <div class="am-scrobble-sub">
-                  <template v-if="state.scrobbleStatus?.sessionReportedCount">
-                    本次已向 QQ音乐回传 {{ state.scrobbleStatus.sessionReportedCount }} 首（累计
+                  <template v-if="state.scrobbleStatus?.lastError">
+                    最近一次上报提示：{{ state.scrobbleStatus.lastError }}（点击右侧「刷新」重试）
+                  </template>
+                  <template v-else-if="state.scrobbleStatus?.sessionReportedCount">
+                    本次已向 QQ音乐云端同步 {{ state.scrobbleStatus.sessionReportedCount }} 首（累计
                     {{ formatDurationSeconds(state.scrobbleStatus.sessionReportedSeconds) }}）
                     <template v-if="state.scrobbleStatus.lastTrackTitle">
                       · 最近「{{ state.scrobbleStatus.lastTrackTitle }}」
                     </template>
                   </template>
                   <template v-else>
-                    播放达有效时长后自动上报至 QQ音乐官方统计网关，同步累积听歌时长、音力值与听歌报告
+                    播放、暂停或切歌时自动向 QQ音乐云端同步听歌状态与有效时长（实时计入今日时长与音力值，画像趋势按日汇总）
                   </template>
                 </div>
               </div>

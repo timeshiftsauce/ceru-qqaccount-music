@@ -62,11 +62,9 @@ export class QqRadioController {
     operation: OperationContext,
   ): Promise<RadioSnapshot> {
     await this.client.ensurePermission(PERMISSION_KEYS.PLAYER_CONTROL, operation, true)
-    const canReadPlayer = await this.client.ensurePermission(
-      PERMISSION_KEYS.PLAYER_READ,
-      operation,
-      false,
-    )
+    const canReadPlayer = await this.client
+      .ensurePermission(PERMISSION_KEYS.PLAYER_READ, operation, true)
+      .catch(() => false)
 
     // Snapshot previous queue before entering radio mode (only if not already in radio mode)
     const seeds: number[] = []

@@ -24,6 +24,8 @@ const PLAY_REPORT_SALT = 'gk2$Lh-&l4#!4iow'
 const MAX_PLAY_REPORT_SECONDS = 86_400
 const MIN_PLAY_REPORT_SECONDS = 5
 const ANDROID_SESSION_TTL_MS = 30 * 60 * 1000
+const STORAGE_RECENT_PLAYS_KEY = 'tx.recentPlays.v1'
+const MAX_STORED_RECENT_PER_UIN = 80
 
 export interface PlayDurationReportInput {
   songMid: string
@@ -35,6 +37,33 @@ export interface PlayDurationReportInput {
   singerId?: number
   coSinger?: string
   trackInfo?: NormalizedTrackInfo | null
+  countTrack?: boolean
+}
+
+export interface ActiveListeningStateInput {
+  songMid: string
+  songId: number
+  songType?: number
+  pauseFlag: boolean
+  durationMs: number
+  positionMs: number
+  trackInfo?: NormalizedTrackInfo | null
+}
+
+function getChinaYmd(): string {
+  try {
+    return new Intl.DateTimeFormat('en-CA', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    })
+      .format(new Date())
+      .replace(/-/g, '')
+  } catch {
+    const d = new Date()
+    return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`
+  }
 }
 
 function escapeXmlText(raw: string): string {
@@ -92,12 +121,23 @@ export class QqListeningService {
     { uid: string; sid: string; expiresAt: number }
   >()
   private readonly sessionRecentByUin = new Map<string, NormalizedTrackInfo[]>()
+  private recentLoadPromise: Promise<void> | null = null
+  private recentPersistChain: Promise<void> = Promise.resolve()
+
+  // Tracks same-day reported seconds so UI reflects newly scrobbled duration immediately
+  // even during the 5-30s window before Tencent's SoundPowerSvr `todayLT` cache updates.
+  private readonly todayTrackerByUin = new Map<
+    string,
+    { ymd: string; baselineServerSec: number; pendingDeltaSec: number }
+  >()
 
   private sessionReportedCount = 0
   private sessionReportedSeconds = 0
   private lastTrackTitle?: string
   private lastTrackSeconds?: number
   private lastReportedAt?: number
+  private lastActiveReportAt?: number
+  private lastError?: string
 
   constructor(
     private readonly ctx: PluginContext,
@@ -115,19 +155,120 @@ export class QqListeningService {
       ...(this.lastTrackTitle ? { lastTrackTitle: this.lastTrackTitle } : {}),
       ...(this.lastTrackSeconds ? { lastTrackSeconds: this.lastTrackSeconds } : {}),
       ...(this.lastReportedAt ? { lastReportedAt: this.lastReportedAt } : {}),
+      ...(this.lastActiveReportAt ? { lastActiveReportAt: this.lastActiveReportAt } : {}),
+      ...(this.lastError ? { lastError: this.lastError } : {}),
     }
+  }
+
+  private ensureRecentLoaded(): Promise<void> {
+    if (!this.recentLoadPromise) {
+      this.recentLoadPromise = (async () => {
+        try {
+          const saved = (await this.ctx.storage.get(STORAGE_RECENT_PLAYS_KEY)) as {
+            byUin?: Record<string, NormalizedTrackInfo[]>
+          } | null
+          const byUin = saved?.byUin
+          if (byUin && typeof byUin === 'object') {
+            for (const [uin, list] of Object.entries(byUin)) {
+              if (!Array.isArray(list) || !uin) continue
+              const existing = this.sessionRecentByUin.get(uin) || []
+              const seen = new Set<string>()
+              const merged: NormalizedTrackInfo[] = []
+              for (const item of [...existing, ...list]) {
+                if (!item?.songMid || seen.has(item.songMid)) continue
+                seen.add(item.songMid)
+                merged.push(item)
+              }
+              this.sessionRecentByUin.set(uin, merged.slice(0, MAX_STORED_RECENT_PER_UIN))
+            }
+          }
+        } catch {
+          // Non-fatal on fresh storage
+        }
+      })()
+    }
+    return this.recentLoadPromise
+  }
+
+  private schedulePersistRecent(): void {
+    this.recentPersistChain = this.recentPersistChain
+      .then(async () => {
+        const byUin: Record<string, NormalizedTrackInfo[]> = {}
+        for (const [uin, list] of this.sessionRecentByUin.entries()) {
+          if (uin && list.length > 0) {
+            byUin[uin] = list.slice(0, MAX_STORED_RECENT_PER_UIN)
+          }
+        }
+        await this.ctx.storage.set(STORAGE_RECENT_PLAYS_KEY, { byUin } as any)
+      })
+      .catch(() => {})
   }
 
   recordLocalRecentTrack(uin: string, info: NormalizedTrackInfo): void {
     const cleanUin = String(uin || '').replace(/^o+/i, '').trim()
     if (!cleanUin || !info.songMid) return
     const current = this.sessionRecentByUin.get(cleanUin) || []
-    const next = [info, ...current.filter((item) => item.songMid !== info.songMid)].slice(0, 50)
-    this.sessionRecentByUin.set(cleanUin, next)
+    this.sessionRecentByUin.set(
+      cleanUin,
+      [info, ...current.filter((item) => item.songMid !== info.songMid)].slice(
+        0,
+        MAX_STORED_RECENT_PER_UIN,
+      ),
+    )
+    void this.ensureRecentLoaded().then(() => {
+      const merged = this.sessionRecentByUin.get(cleanUin) || []
+      this.sessionRecentByUin.set(
+        cleanUin,
+        [info, ...merged.filter((item) => item.songMid !== info.songMid)].slice(
+          0,
+          MAX_STORED_RECENT_PER_UIN,
+        ),
+      )
+      this.schedulePersistRecent()
+    })
+  }
+
+  private recordSameDayScrobbleSeconds(cleanUin: string, addedSeconds: number): void {
+    if (!cleanUin || addedSeconds <= 0) return
+    const ymd = getChinaYmd()
+    const cur = this.todayTrackerByUin.get(cleanUin)
+    if (!cur || cur.ymd !== ymd) {
+      this.todayTrackerByUin.set(cleanUin, {
+        ymd,
+        baselineServerSec: 0,
+        pendingDeltaSec: addedSeconds,
+      })
+    } else {
+      cur.pendingDeltaSec = Math.min(MAX_PLAY_REPORT_SECONDS, cur.pendingDeltaSec + addedSeconds)
+    }
+  }
+
+  private reconcileTodaySeconds(cleanUin: string, serverTodaySeconds: number): number {
+    const clampedServer = Math.min(
+      MAX_PLAY_REPORT_SECONDS,
+      Math.max(0, Math.round(Number(serverTodaySeconds) || 0)),
+    )
+    if (!cleanUin) return clampedServer
+    const ymd = getChinaYmd()
+    const cur = this.todayTrackerByUin.get(cleanUin)
+    if (!cur || cur.ymd !== ymd) {
+      this.todayTrackerByUin.set(cleanUin, {
+        ymd,
+        baselineServerSec: clampedServer,
+        pendingDeltaSec: 0,
+      })
+      return clampedServer
+    }
+    if (clampedServer > cur.baselineServerSec) {
+      const absorbed = clampedServer - cur.baselineServerSec
+      cur.baselineServerSec = clampedServer
+      cur.pendingDeltaSec = Math.max(0, cur.pendingDeltaSec - absorbed)
+    }
+    return Math.min(MAX_PLAY_REPORT_SECONDS, cur.baselineServerSec + cur.pendingDeltaSec)
   }
 
   /**
-   * Reads QQ Music cloud recent play history overlaid with newly played tracks from the active session.
+   * Reads QQ Music cloud recent play history overlaid with persisted tracks played in CeruMusic.
    */
   async readMergedHistory(
     auth: AuthCallContext,
@@ -135,6 +276,7 @@ export class QqListeningService {
     limit = 40,
     options?: { accountScoped?: boolean; connectionId?: string },
   ): Promise<MusicTrack[]> {
+    await this.ensureRecentLoaded()
     const cleanUin = String(auth.session?.uin || '').replace(/^o+/i, '').trim()
     const localInfos = cleanUin ? this.sessionRecentByUin.get(cleanUin) || [] : []
     const remoteTracks = await this.library
@@ -212,8 +354,75 @@ export class QqListeningService {
   }
 
   /**
+   * Publishes active listening state (`music.richFlag.listening.ListeningMusicReport`) to `u.y.qq.com`
+   * so QQ Music cloud knows the account is actively playing / pausing this track across devices.
+   */
+  async reportActiveListeningState(
+    input: ActiveListeningStateInput,
+    auth: AuthCallContext,
+    operation: OperationContext,
+  ): Promise<boolean> {
+    const session = auth.session
+    if (!session?.uin || !session.musickey) return false
+    const songMid = String(input.songMid || '').trim()
+    const songId = Math.max(0, Math.floor(Number(input.songId) || 0))
+    if (!songMid || songMid.length > 128) return false
+
+    const cleanUin = String(session.uin).replace(/^o+/i, '').trim()
+    if (input.trackInfo && cleanUin) {
+      this.recordLocalRecentTrack(cleanUin, input.trackInfo)
+    }
+
+    const durationMs = Math.max(0, Math.round(Number(input.durationMs) || 0))
+    const positionMs =
+      durationMs > 0
+        ? Math.min(durationMs, Math.max(0, Math.round(Number(input.positionMs) || 0)))
+        : 0
+    const remainingMs = Math.max(0, durationMs - positionMs)
+
+    try {
+      const data = await this.client.rpc<any>(
+        {
+          module: 'music.richFlag.listening',
+          method: 'ListeningMusicReport',
+          param: {
+            songmid: songMid,
+            songtype: normalizeWriteSongType(input.songType),
+            pauseFlag: Boolean(input.pauseFlag),
+            remainingTime: remainingMs,
+            songPlayTime: durationMs,
+            songid: songId,
+            speed: 1.0,
+            icon2: 0,
+          },
+        },
+        {
+          platform: 'android',
+          signed: true,
+          preserveBool: true,
+          session,
+          credential: auth.credential,
+          operation,
+          timeoutMs: 8000,
+        },
+      )
+      const ok = Number(data?.code ?? 0) === 0
+      if (ok) {
+        this.lastActiveReportAt = Date.now()
+      }
+      return ok
+    } catch {
+      return false
+    }
+  }
+
+  /**
    * Reports real listened track duration to QQ Music's official Android stat gateway (`stat6.y.qq.com/android/fcgi-bin/imusic_tj`)
-   * so QQ Music cloud recent plays, SoundPower daily listening time, and annual/monthly Listening Reports stay synchronized.
+   * so QQ Music SoundPower daily listening time (`todayLT`), rankings, and Listening Reports stay synchronized.
+   *
+   * IMPORTANT: Never pass `credential: auth.credential` to `stat6.y.qq.com` because CeruMusic's vault
+   * binds `auth.credential` exclusively to `https://u.y.qq.com` (`AccountController.authorizeRequest`).
+   * `stat6.y.qq.com` authenticates via `headers.Cookie` + XML `<qq>` & `<authst>`.
    */
   async reportPlayDuration(
     input: PlayDurationReportInput,
@@ -350,48 +559,57 @@ export class QqListeningService {
       `    <item ${attrXml}/>\r\n` +
       `</root>`
 
-    const useVaultCredential =
-      !!auth.credential &&
-      !session.cookieOverridden &&
-      (await this.client.ensurePermission(PERMISSION_KEYS.CREDENTIAL, operation, false))
-
     const headers: Record<string, string> = {
       'Content-Type': 'application/xml; charset=utf-8',
       Accept: '*/*',
       'User-Agent': ANDROID_USER_AGENT,
-    }
-    if (!useVaultCredential) {
-      headers.Cookie = buildSessionCookie(session)
+      Cookie: buildSessionCookie(session),
     }
 
-    const resp = await this.ctx.http.request({
-      url: PLAY_REPORT_URL,
-      method: 'POST',
-      headers,
-      body: xml,
-      responseType: 'arraybuffer',
-      permissionKey: PERMISSION_KEYS.NETWORK,
-      operation,
-      timeoutMs: 10_000,
-      ...(useVaultCredential && auth.credential ? { credential: auth.credential } : {}),
-    })
+    try {
+      const resp = await this.ctx.http.request({
+        url: PLAY_REPORT_URL,
+        method: 'POST',
+        headers,
+        body: xml,
+        responseType: 'arraybuffer',
+        permissionKey: PERMISSION_KEYS.NETWORK,
+        operation,
+        timeoutMs: 10_000,
+      })
 
-    if (resp.status < 200 || resp.status >= 300) {
-      return false
-    }
-
-    const decoded = decodeStatGatewayBody(resp.body)
-    const ok = Number(decoded?.code ?? -1) === 0
-    if (ok) {
-      this.sessionReportedCount += 1
-      this.sessionReportedSeconds += playedSeconds
-      if (input.trackInfo?.title) {
-        this.lastTrackTitle = input.trackInfo.title
+      if (resp.status < 200 || resp.status >= 300) {
+        this.lastError = `HTTP ${resp.status}`
+        this.ctx.log.warn('上报 QQ音乐听歌时长返回非 2xx 状态', { status: resp.status })
+        return false
       }
-      this.lastTrackSeconds = playedSeconds
-      this.lastReportedAt = Date.now()
+
+      const decoded = decodeStatGatewayBody(resp.body)
+      const code = Number(decoded?.code ?? -1)
+      const ok = code === 0
+      if (ok) {
+        this.lastError = undefined
+        if (input.countTrack !== false) {
+          this.sessionReportedCount += 1
+        }
+        this.sessionReportedSeconds += playedSeconds
+        this.recordSameDayScrobbleSeconds(cleanUin, playedSeconds)
+        if (input.trackInfo?.title) {
+          this.lastTrackTitle = input.trackInfo.title
+        }
+        this.lastTrackSeconds = playedSeconds
+        this.lastReportedAt = Date.now()
+      } else {
+        this.lastError = `网关错误码 ${code}`
+        this.ctx.log.warn('上报 QQ音乐听歌时长被网关拒绝', { code, msg: decoded?.msg })
+      }
+      return ok
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      this.lastError = message
+      this.ctx.log.warn('上报 QQ音乐听歌时长异常', { message })
+      throw err
     }
-    return ok
   }
 
   private normalizeSongList(rawList: unknown): HubSerializedTrack[] {
@@ -420,6 +638,8 @@ export class QqListeningService {
     if (!session?.uin || !session.musickey) {
       throw new QqApiError('AUTH_REQUIRED', '请先登录 QQ音乐账号以查看听歌报告与时长')
     }
+    await this.ensureRecentLoaded()
+    const cleanUin = String(session.uin).replace(/^o+/i, '').trim()
 
     const rpcOpts = {
       platform: 'web' as const,
@@ -467,7 +687,7 @@ export class QqListeningService {
           module: 'music.musichallSong.RecentPlayList',
           method: 'GetRecentPlayList',
           param: {
-            uin: String(session.uin).replace(/^o+/i, ''),
+            uin: cleanUin,
             begin: 0,
             num: 40,
           },
@@ -482,9 +702,9 @@ export class QqListeningService {
     const profileData = profileRes.status === 'fulfilled' ? profileRes.value : null
     const recentData = recentRes.status === 'fulfilled' ? recentRes.value : null
 
-    const todayListenSeconds = Math.min(
-      MAX_PLAY_REPORT_SECONDS,
-      Math.max(0, Math.round(Number(powerData?.todayLT ?? 0) || 0)),
+    const todayListenSeconds = this.reconcileTodaySeconds(
+      cleanUin,
+      Number(powerData?.todayLT ?? 0) || 0,
     )
     const powerInfo = powerData?.powerInfo || {}
     const levelName = String(powerInfo.name || (powerInfo.level ? `S${powerInfo.level}` : '')).trim()
@@ -576,8 +796,7 @@ export class QqListeningService {
             .slice(-8)
         : []
 
-    // Merge local session scrobbled songs ahead of cloud RecentPlayList
-    const cleanUin = String(session.uin).replace(/^o+/i, '').trim()
+    // Merge persisted CeruMusic plays ahead of cloud RecentPlayList
     const localRecent = (this.sessionRecentByUin.get(cleanUin) || []).map((info) =>
       toSerializedHubTrack(this.pluginId, info),
     )

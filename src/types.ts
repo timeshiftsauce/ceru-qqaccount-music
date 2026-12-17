@@ -18,6 +18,8 @@ export interface QqScrobbleStatus {
   lastTrackTitle?: string
   lastTrackSeconds?: number
   lastReportedAt?: number
+  lastActiveReportAt?: number
+  lastError?: string
 }
 
 export interface QqListeningChartBar {
