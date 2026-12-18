@@ -1,15 +1,21 @@
 <script setup lang="ts">
 import '../styles/apple-shadcn.css'
-import { computed, onMounted, ref } from 'vue'
+import { computed, markRaw, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   ChevronDown,
   ChevronUp,
   Compass,
+  Copy,
+  Disc3,
+  ExternalLink,
+  Heart,
+  ListPlus,
   Play,
   Radio,
   RefreshCw,
   RotateCcw,
   Sparkles,
+  UserRound,
 } from 'lucide-vue-next'
 import { useAction, useView, useViewState } from '@shiqianjiang/ceru-plugin-sdk/vue'
 import type { JsonObject } from '@shiqianjiang/ceru-plugin-sdk'
@@ -20,6 +26,10 @@ import type {
 } from '../types.js'
 import UiTabs from '../components/ui/UiTabs.vue'
 import UiButton from '../components/ui/UiButton.vue'
+import UiContextMenu, {
+  type UiContextMenuHeader,
+  type UiContextMenuItem,
+} from '../components/ui/UiContextMenu.vue'
 import ArtworkCard from '../components/ui/ArtworkCard.vue'
 import TrackRow from '../components/ui/TrackRow.vue'
 
@@ -39,12 +49,36 @@ const openPlaylistAction = useAction<{
   trackCount?: number
   description?: string
 }>('playlist.open')
+const prefetchPlaylistAction = useAction<{
+  ref?: any
+  id?: string
+  dirId?: number
+  isFavoriteDir?: boolean
+}>('playlist.prefetch')
+const playPlaylistAction = useAction<{
+  ref?: any
+  id?: string
+  dirId?: number
+  isFavoriteDir?: boolean
+}>('playlist.play')
 const importPlaylistCardAction = useAction<{ ref: any }>('playlist.import.card')
+const likeQqTrackAction = useAction<
+  { songMid: string; liked?: boolean; songId?: number; songType?: number },
+  { ok: boolean; liked: boolean; message: string }
+>('track.likeQq')
 const startRadioAction = useAction<{ mode: 'guess' | 'current' }>('radio.start')
 const stopRadioAction = useAction<{ restore: boolean }>('radio.stop')
-const openHubArtistAction = useAction<{ singerMid: string }>('hub.exploreArtist')
-const openHubAlbumAction = useAction<{ albumMid: string }>('hub.exploreAlbum')
-const openHubAction = useAction<{ tab?: string }>('hub.open')
+const openHubAction = useAction<{
+  tab?: string
+  pendingExploreTarget?: {
+    kind: 'artist' | 'album'
+    mid: string
+    name?: string
+    title?: string
+    artistName?: string
+    artworkUrl?: string
+  }
+}>('hub.open')
 
 const activeTrackShelf = ref<'daily' | 'radar' | 'new'>('daily')
 const showAllTracks = ref(false)
@@ -189,16 +223,215 @@ function importPlaylist(pl: DiscoverSerializedPlaylist) {
   void importPlaylistCardAction({ ref: pl.ref })
 }
 
-async function jumpToArtist(artistMid: string) {
-  if (!artistMid) return
-  await openHubArtistAction({ singerMid: artistMid })
-  await openHubAction({ tab: 'explore' })
+const playingPlaylistId = ref<string | null>(null)
+const miniToast = ref('')
+let miniToastTimer: ReturnType<typeof setTimeout> | null = null
+
+const ctxMenu = ref<{
+  open: boolean
+  x: number
+  y: number
+  header?: UiContextMenuHeader
+  items: UiContextMenuItem[]
+  handlers: Record<string, () => void | Promise<void>>
+}>({
+  open: false,
+  x: 0,
+  y: 0,
+  header: undefined,
+  items: [],
+  handlers: {},
+})
+
+function showMiniToast(msg: string) {
+  miniToast.value = msg
+  if (miniToastTimer) clearTimeout(miniToastTimer)
+  miniToastTimer = setTimeout(() => {
+    miniToast.value = ''
+  }, 2600)
 }
 
-async function jumpToAlbum(albumMid: string) {
+function closeCtxMenu() {
+  ctxMenu.value.open = false
+}
+
+function handleCtxMenuSelect(id: string) {
+  const fn = ctxMenu.value.handlers[id]
+  if (fn) void fn()
+}
+
+async function copyTextSafe(text: string, label: string) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      showMiniToast(`已复制${label}`)
+      return
+    }
+  } catch {
+    // Fallback below
+  }
+  showMiniToast(`${label}：${text}`)
+}
+
+function handlePrefetchPlaylist(pl: DiscoverSerializedPlaylist) {
+  void prefetchPlaylistAction({ ref: pl.ref, id: pl.id }).catch(() => undefined)
+}
+
+async function handleDirectPlayPlaylist(pl: DiscoverSerializedPlaylist) {
+  if (playingPlaylistId.value) return
+  playingPlaylistId.value = pl.id
+  try {
+    const res = (await playPlaylistAction({ ref: pl.ref, id: pl.id })) as {
+      ok?: boolean
+      count?: number
+    } | null
+    showMiniToast(
+      res?.count ? `已开始播放「${pl.title}」(${res.count} 首)` : `已开始播放「${pl.title}」`,
+    )
+  } catch (err) {
+    showMiniToast(err instanceof Error ? err.message : '播放歌单失败')
+  } finally {
+    if (playingPlaylistId.value === pl.id) {
+      playingPlaylistId.value = null
+    }
+  }
+}
+
+function openPlaylistMenu(e: MouseEvent, pl: DiscoverSerializedPlaylist) {
+  const shareId = String(pl.ref?.id || pl.id).replace(/^dir:/, '')
+  const shareUrl = `https://y.qq.com/n/ryqq/playlist/${encodeURIComponent(shareId)}`
+  ctxMenu.value = {
+    open: true,
+    x: e.clientX,
+    y: e.clientY,
+    header: {
+      title: pl.title,
+      subtitle: pl.author || (pl.trackCount ? `${pl.trackCount} 首曲目` : 'QQ音乐推荐歌单'),
+      coverUrl: pl.artworkUrl || undefined,
+    },
+    items: [
+      { id: 'play', label: '立即播放歌单', icon: markRaw(Play) },
+      { id: 'open', label: '打开歌单详情', icon: markRaw(ExternalLink) },
+      { id: 'import', label: '导入到澜音本地歌单', icon: markRaw(ListPlus), dividerBefore: true },
+      { id: 'copy', label: '复制歌单链接', icon: markRaw(Copy), dividerBefore: true },
+    ],
+    handlers: {
+      play: () => handleDirectPlayPlaylist(pl),
+      open: () => openPlaylist(pl),
+      import: () => importPlaylist(pl),
+      copy: () => copyTextSafe(shareUrl, '歌单链接'),
+    },
+  }
+}
+
+function openTrackMenu(e: MouseEvent, track: HubSerializedTrack, list: HubSerializedTrack[]) {
+  const primaryArtist = track.artists?.[0]
+  const shareUrl = `https://y.qq.com/n/ryqq/songDetail/${encodeURIComponent(track.id)}`
+  ctxMenu.value = {
+    open: true,
+    x: e.clientX,
+    y: e.clientY,
+    header: {
+      title: track.title,
+      subtitle: track.artist || track.albumTitle,
+      coverUrl: track.artworkUrl || undefined,
+    },
+    items: [
+      { id: 'play', label: '立即播放', icon: markRaw(Play) },
+      { id: 'radio', label: '以此曲开启相似漫游', icon: markRaw(Radio) },
+      {
+        id: 'like',
+        label: '收藏到 QQ音乐「我喜欢」',
+        icon: markRaw(Heart),
+        disabled: !state.value?.signedIn,
+        dividerBefore: true,
+      },
+      {
+        id: 'artist',
+        label: primaryArtist?.name ? `查看歌手 · ${primaryArtist.name}` : '查看歌手',
+        icon: markRaw(UserRound),
+        disabled: !primaryArtist?.mid,
+        dividerBefore: true,
+      },
+      {
+        id: 'album',
+        label: track.albumTitle ? `查看专辑 · ${track.albumTitle}` : '查看专辑',
+        icon: markRaw(Disc3),
+        disabled: !track.albumMid,
+      },
+      { id: 'copy', label: '复制歌曲链接', icon: markRaw(Copy), dividerBefore: true },
+    ],
+    handlers: {
+      play: async () => {
+        await playAction({
+          refs: list.map((item) => item.ref),
+          ref: track.ref,
+        })
+      },
+      radio: async () => {
+        await playAction({
+          refs: list.map((item) => item.ref),
+          ref: track.ref,
+        })
+        await startRadioAction({ mode: 'current' })
+        showMiniToast(`已围绕「${track.title}」开启相似漫游`)
+      },
+      like: async () => {
+        try {
+          const res = await likeQqTrackAction({
+            songMid: track.id,
+            liked: true,
+            songId: track.songId,
+          })
+          showMiniToast(res?.message || `已收藏「${track.title}」到 QQ音乐「我喜欢」`)
+        } catch (err) {
+          showMiniToast(err instanceof Error ? err.message : '收藏到 QQ音乐失败')
+        }
+      },
+      artist: () => {
+        if (primaryArtist?.mid) {
+          jumpToArtist(primaryArtist.mid, primaryArtist.name)
+        }
+      },
+      album: () => {
+        if (track.albumMid) {
+          jumpToAlbum(track.albumMid, track.albumTitle, track.artworkUrl, track.artist)
+        }
+      },
+      copy: () => copyTextSafe(shareUrl, '歌曲链接'),
+    },
+  }
+}
+
+function jumpToArtist(artistMid: string, artistName?: string) {
+  if (!artistMid) return
+  void openHubAction({
+    tab: 'explore',
+    pendingExploreTarget: {
+      kind: 'artist',
+      mid: artistMid,
+      name: artistName,
+    },
+  })
+}
+
+function jumpToAlbum(
+  albumMid: string,
+  albumTitle?: string,
+  artworkUrl?: string,
+  artistName?: string,
+) {
   if (!albumMid) return
-  await openHubAlbumAction({ albumMid })
-  await openHubAction({ tab: 'explore' })
+  void openHubAction({
+    tab: 'explore',
+    pendingExploreTarget: {
+      kind: 'album',
+      mid: albumMid,
+      title: albumTitle,
+      artworkUrl,
+      artistName,
+    },
+  })
 }
 
 onMounted(async () => {
@@ -214,6 +447,13 @@ onMounted(async () => {
     loadingInitial.value = false
   }
 })
+
+onBeforeUnmount(() => {
+  if (miniToastTimer) {
+    clearTimeout(miniToastTimer)
+    miniToastTimer = null
+  }
+})
 </script>
 
 <template>
@@ -221,6 +461,7 @@ onMounted(async () => {
     class="am-viewport"
     :class="{ 'am-home-bleed': !isIsolatedFrame }"
     :data-theme="theme"
+    @scroll="closeCtxMenu"
   >
     <div class="am-page-inner" :style="isIsolatedFrame ? { paddingInline: '4px' } : undefined">
       <!-- Subtle Editorial Subheader -->
@@ -426,8 +667,14 @@ onMounted(async () => {
             :artwork-url="pl.artworkUrl"
             :badge="pl.trackCount ? `${pl.trackCount} 首` : undefined"
             show-import
+            separate-play-action
+            :play-loading="playingPlaylistId === pl.id"
+            show-menu-button
             @open="openPlaylist(pl)"
+            @play="handleDirectPlayPlaylist(pl)"
+            @prefetch="handlePrefetchPlaylist(pl)"
             @import="importPlaylist(pl)"
+            @contextmenu="(e) => openPlaylistMenu(e, pl)"
           />
         </div>
       </section>
@@ -479,11 +726,48 @@ onMounted(async () => {
               @play="(t) => playTrackList(currentShelfTracks, t)"
               @open-artist="jumpToArtist"
               @open-album="jumpToAlbum"
+              @contextmenu="(e, t) => openTrackMenu(e, t, currentShelfTracks)"
             />
           </div>
         </Transition>
       </section>
     </div>
+
+    <Transition name="am-fade-slide">
+      <div
+        v-if="miniToast"
+        style="
+          position: sticky;
+          bottom: 14px;
+          margin: 8px auto 0;
+          width: fit-content;
+          max-width: 90%;
+          padding: 7px 14px;
+          border-radius: 999px;
+          background: var(--am-surface-glass);
+          backdrop-filter: blur(20px) saturate(180%);
+          border: 1px solid var(--am-border-strong);
+          box-shadow: var(--am-shadow-lg);
+          color: var(--am-fg);
+          font-size: 12.5px;
+          font-weight: 500;
+          z-index: 40;
+          pointer-events: none;
+        "
+      >
+        {{ miniToast }}
+      </div>
+    </Transition>
+
+    <UiContextMenu
+      :open="ctxMenu.open"
+      :x="ctxMenu.x"
+      :y="ctxMenu.y"
+      :header="ctxMenu.header"
+      :items="ctxMenu.items"
+      @close="closeCtxMenu"
+      @select="handleCtxMenuSelect"
+    />
   </div>
 </template>
 

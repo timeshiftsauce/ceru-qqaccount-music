@@ -54,6 +54,7 @@ import type {
   PluginRuntimeSettings,
   QqAlbumSummary,
   QqArtistSummary,
+  QqListeningProfileCard,
   QqListeningReportState,
   QqPlaylistSummary,
   SettingsViewState,
@@ -127,7 +128,21 @@ export default definePlugin(async (ctx) => {
 
   const hiresCoverCache = new Map<string, string>()
   let cachedUserPlaylists: QqPlaylistSummary[] = []
+  let lastPlaylistsSyncAt = 0
+  let inflightPlaylistsPromise: Promise<QqPlaylistSummary[]> | null = null
   let cachedListeningReport: QqListeningReportState | undefined
+  let lastReportSyncAt = 0
+  let inflightReportPromise: Promise<QqListeningReportState | undefined> | null = null
+  const profileCardDetailCache = new Map<
+    string,
+    {
+      detail: NonNullable<QqListeningReportState['activeProfileDetail']> & { coverUrl?: string }
+      expiresAt: number
+    }
+  >()
+  let silentPlaylistsTimer: ReturnType<typeof setTimeout> | null = null
+  let silentReportTimer: ReturnType<typeof setTimeout> | null = null
+
   let hubState: HubViewState = {
     signedIn: false,
     radio: radioController.snapshot(),
@@ -178,6 +193,130 @@ export default definePlugin(async (ctx) => {
       deadlineAt: Date.now() + 60_000,
       signal: new AbortController().signal,
     } as OperationContext
+  }
+
+  function invalidatePlaylistCachesForDiff(
+    prevList: QqPlaylistSummary[],
+    nextList: QqPlaylistSummary[],
+  ) {
+    if (!prevList.length) return
+    const prevMap = new Map<string, QqPlaylistSummary>()
+    for (const item of prevList) {
+      prevMap.set(item.isFavoriteDir ? 'dir:201' : item.id, item)
+    }
+    const nextMap = new Map<string, QqPlaylistSummary>()
+    for (const item of nextList) {
+      const key = item.isFavoriteDir ? 'dir:201' : item.id
+      nextMap.set(key, item)
+      const prev = prevMap.get(key)
+      if (!prev || prev.trackCount !== item.trackCount || prev.name !== item.name) {
+        playlistApi.invalidatePlaylistCache(key)
+      }
+    }
+    for (const key of prevMap.keys()) {
+      if (!nextMap.has(key)) {
+        playlistApi.invalidatePlaylistCache(key)
+      }
+    }
+  }
+
+  function prewarmFavoritePlaylist(uin?: string) {
+    if (!uin || playlistApi.hasFirstPageCached('dir:201', uin)) return
+    const op = systemOperation()
+    void authManager
+      .withAuthRetry(op, false, (auth) =>
+        playlistApi.getPlaylistTracks('dir:201', undefined, 100, auth, op),
+      )
+      .catch(() => null)
+  }
+
+  async function syncUserPlaylistsCached(
+    op: OperationContext,
+    force = false,
+    interactive = false,
+    uin?: string,
+  ): Promise<QqPlaylistSummary[]> {
+    if (!force && cachedUserPlaylists.length > 0 && Date.now() - lastPlaylistsSyncAt <= 15_000) {
+      return cachedUserPlaylists
+    }
+    if (inflightPlaylistsPromise) {
+      return inflightPlaylistsPromise
+    }
+    const task = authManager
+      .withAuthRetry(op, interactive, (a) => libraryApi.listUserPlaylists(a, op))
+      .then((nextList) => {
+        invalidatePlaylistCachesForDiff(cachedUserPlaylists, nextList)
+        cachedUserPlaylists = nextList
+        lastPlaylistsSyncAt = Date.now()
+        prewarmFavoritePlaylist(uin)
+        return nextList
+      })
+      .catch(() => cachedUserPlaylists)
+      .finally(() => {
+        if (inflightPlaylistsPromise === task) {
+          inflightPlaylistsPromise = null
+        }
+      })
+    inflightPlaylistsPromise = task
+    return task
+  }
+
+  async function syncListeningReportCached(
+    op: OperationContext,
+    force = false,
+    interactive = false,
+  ): Promise<QqListeningReportState | undefined> {
+    if (!force && cachedListeningReport && Date.now() - lastReportSyncAt <= 15_000) {
+      return cachedListeningReport
+    }
+    if (inflightReportPromise) {
+      return inflightReportPromise
+    }
+    const task = authManager
+      .withAuthRetry(op, interactive, (a) => listeningService.fetchListeningReport(a, op))
+      .then((next) => {
+        const prevActiveDetail = cachedListeningReport?.activeProfileDetail
+        const merged = prevActiveDetail ? { ...next, activeProfileDetail: prevActiveDetail } : next
+        cachedListeningReport = merged
+        lastReportSyncAt = Date.now()
+        return merged
+      })
+      .catch((err) => {
+        if (interactive) throw err
+        return cachedListeningReport
+      })
+      .finally(() => {
+        if (inflightReportPromise === task) {
+          inflightReportPromise = null
+        }
+      })
+    inflightReportPromise = task
+    return task
+  }
+
+  function scheduleSilentPlaylistsRefresh(delayMs = 700) {
+    if (!hubState.signedIn) return
+    if (silentPlaylistsTimer) clearTimeout(silentPlaylistsTimer)
+    silentPlaylistsTimer = setTimeout(() => {
+      silentPlaylistsTimer = null
+      if (!hubState.signedIn) return
+      void refreshHubState(systemOperation(), {}, { forcePlaylists: true, silent: true }).catch(
+        () => {},
+      )
+    }, delayMs)
+  }
+
+  function scheduleSilentReportRefresh(delayMs = 1200) {
+    if (!hubState.signedIn) return
+    if (hubState.activeTab !== 'report' && !cachedListeningReport) return
+    if (silentReportTimer) clearTimeout(silentReportTimer)
+    silentReportTimer = setTimeout(() => {
+      silentReportTimer = null
+      if (!hubState.signedIn) return
+      void refreshHubState(systemOperation(), {}, { forceReport: true, silent: true }).catch(
+        () => {},
+      )
+    }, delayMs)
   }
 
   async function publishLoginModalState(patch: Partial<LoginModalCustomState>) {
@@ -279,7 +418,13 @@ export default definePlugin(async (ctx) => {
   async function refreshHubState(
     op: OperationContext,
     patch?: Partial<HubViewState>,
-    options?: { interactive?: boolean; ensureLibraryRead?: boolean },
+    options?: {
+      interactive?: boolean
+      ensureLibraryRead?: boolean
+      forcePlaylists?: boolean
+      forceReport?: boolean
+      silent?: boolean
+    },
   ): Promise<HubViewState> {
     const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
       session: null,
@@ -290,7 +435,8 @@ export default definePlugin(async (ctx) => {
     let currentPlaying: HubViewState['currentPlaying'] | undefined
     const permStatus = (await ctx.permissions.query({ key: PERMISSION_KEYS.PLAYER_READ })).status
     const canReadPlayer =
-      permStatus === 'granted' || (options?.interactive === true && permStatus !== 'denied')
+      permStatus === 'granted' ||
+      (!options?.silent && options?.interactive === true && permStatus !== 'denied')
     if (canReadPlayer) {
       const playerState = await ctx.player
         .getState({ permissionKey: PERMISSION_KEYS.PLAYER_READ, operation: op })
@@ -298,26 +444,34 @@ export default definePlugin(async (ctx) => {
       currentPlaying = buildCurrentPlayingInfo(playerState?.track)
     }
 
-    if (signedIn && (!cachedUserPlaylists.length || patch?.qqPlaylists !== undefined)) {
-      cachedUserPlaylists =
-        patch?.qqPlaylists ??
-        (await authManager
-          .withAuthRetry(op, false, (a) => libraryApi.listUserPlaylists(a, op))
-          .catch(() => cachedUserPlaylists))
-    } else if (!signedIn) {
+    if (signedIn) {
+      if (patch?.qqPlaylists !== undefined) {
+        invalidatePlaylistCachesForDiff(cachedUserPlaylists, patch.qqPlaylists)
+        cachedUserPlaylists = patch.qqPlaylists
+        lastPlaylistsSyncAt = Date.now()
+      } else {
+        await syncUserPlaylistsCached(
+          op,
+          Boolean(options?.forcePlaylists),
+          false,
+          authCtx.session?.uin,
+        )
+      }
+    } else {
       cachedUserPlaylists = []
+      lastPlaylistsSyncAt = 0
     }
 
     if (!signedIn) {
       cachedListeningReport = undefined
-    } else if ((patch?.activeTab ?? hubState.activeTab) === 'report') {
+      lastReportSyncAt = 0
+    } else if ((patch?.activeTab ?? hubState.activeTab) === 'report' || options?.forceReport) {
       if (patch?.listeningReport === undefined) {
         await flushActiveListeningCheckpoint(op, 10).catch(() => {})
-      }
-      if (!cachedListeningReport && patch?.listeningReport === undefined) {
-        cachedListeningReport = await authManager
-          .withAuthRetry(op, false, (a) => listeningService.fetchListeningReport(a, op))
-          .catch(() => undefined)
+        await syncListeningReportCached(op, Boolean(options?.forceReport), false)
+      } else {
+        cachedListeningReport = patch.listeningReport
+        lastReportSyncAt = Date.now()
       }
     }
 
@@ -527,9 +681,12 @@ export default definePlugin(async (ctx) => {
           return playlistApi.listByCategory(categoryRef, cursor, op)
         },
         async get(playlistRef, cursor, op) {
-          return authManager.withAuthRetry(op, false, (auth) =>
-            playlistApi.getPlaylistTracks(playlistRef, cursor, 100, auth, op),
+          const { hubTracks: _hubTracks, ...page } = await authManager.withAuthRetry(
+            op,
+            false,
+            (auth) => playlistApi.getPlaylistTracks(playlistRef, cursor, 100, auth, op),
           )
+          return page
         },
       },
       charts: {
@@ -743,8 +900,12 @@ export default definePlugin(async (ctx) => {
       async logout(account, op) {
         await authManager.removeConnection(account.id, account.credential, op)
         recommendService.invalidate()
+        playlistApi.invalidatePlaylistCache()
+        profileCardDetailCache.clear()
         cachedUserPlaylists = []
+        lastPlaylistsSyncAt = 0
         cachedListeningReport = undefined
+        lastReportSyncAt = 0
         void radioController.stop(false, op).catch(() => {})
         void ctx.entries.invalidate().catch(() => {})
       },
@@ -756,15 +917,19 @@ export default definePlugin(async (ctx) => {
   ctx.effects.add(
     ctx.playlistImporters.register(IMPORTER_ID, {
       async getTracks(request, op) {
-        return authManager.withAuthRetry(op, false, (auth) =>
-          playlistApi.getPlaylistTracks(
-            request.value,
-            request.cursor,
-            Math.max(1, Math.min(100, request.limit || 100)),
-            auth,
-            op,
-          ),
+        const { hubTracks: _hubTracks, ...page } = await authManager.withAuthRetry(
+          op,
+          false,
+          (auth) =>
+            playlistApi.getPlaylistTracks(
+              request.value,
+              request.cursor,
+              Math.max(1, Math.min(100, request.limit || 100)),
+              auth,
+              op,
+            ),
         )
+        return page
       },
     }),
   )
@@ -843,12 +1008,17 @@ export default definePlugin(async (ctx) => {
           if (!runtimeSettings.syncLikeOnHeart) return
           const ref = op?.input?.track?.ref as ResourceRef | undefined
           if (!ref || ref.providerId !== PROVIDER_ID || !ref.id) return
-          void syncService.enqueueHeartSync(
-            ref.id,
-            ref.data as Record<string, any> | undefined,
-            !!op.input.liked,
-            systemOperation(),
-          )
+          void syncService
+            .enqueueHeartSync(
+              ref.id,
+              ref.data as Record<string, any> | undefined,
+              !!op.input.liked,
+              systemOperation(),
+            )
+            .then(() => {
+              playlistApi.invalidatePlaylistCache('dir:201')
+              scheduleSilentPlaylistsRefresh(600)
+            })
         }),
       )
     } catch (error) {
@@ -862,8 +1032,12 @@ export default definePlugin(async (ctx) => {
     ctx.events.on('account.changed', (event: any) => {
       if (event?.accountId && event.accountId !== ACCOUNT_ID) return
       recommendService.invalidate()
+      playlistApi.invalidatePlaylistCache()
+      profileCardDetailCache.clear()
       cachedUserPlaylists = []
+      lastPlaylistsSyncAt = 0
       cachedListeningReport = undefined
+      lastReportSyncAt = 0
       void ctx.entries.invalidate().catch(() => {})
       void refreshHubState(systemOperation()).catch(() => {})
       void refreshRecommendState(systemOperation(), true).catch(() => {})
@@ -875,14 +1049,40 @@ export default definePlugin(async (ctx) => {
     ctx.events.on('account.expired', (event: any) => {
       if (event?.accountId && event.accountId !== ACCOUNT_ID) return
       recommendService.invalidate()
+      playlistApi.invalidatePlaylistCache()
+      profileCardDetailCache.clear()
       cachedUserPlaylists = []
+      lastPlaylistsSyncAt = 0
       cachedListeningReport = undefined
+      lastReportSyncAt = 0
       void ctx.entries.invalidate().catch(() => {})
       void refreshHubState(systemOperation()).catch(() => {})
       void refreshRecommendState(systemOperation(), true).catch(() => {})
       void publishSettingsViewState(systemOperation()).catch(() => {})
     }),
   )
+
+  if (ctx.events && typeof ctx.events.on === 'function') {
+    try {
+      ctx.effects.add(
+        ctx.events.on('favorites.changed', (event: any) => {
+          const track = event?.track
+          const source = track?.ref?.providerId ?? track?.source
+          if (!track || source === PROVIDER_ID) {
+            playlistApi.invalidatePlaylistCache('dir:201')
+            scheduleSilentPlaylistsRefresh(900)
+          }
+        }),
+      )
+      ctx.effects.add(
+        ctx.events.on('library.changed', () => {
+          scheduleSilentPlaylistsRefresh(800)
+        }),
+      )
+    } catch {
+      // Optional event subscription
+    }
+  }
 
   interface ActivePlaybackTrackSnapshot {
     songMid: string
@@ -1014,6 +1214,8 @@ export default definePlugin(async (ctx) => {
     const { info, songId } = await resolveTrackInfoAndId(matched, op)
     if (info && authCtx.session.uin) {
       listeningService.recordLocalRecentTrack(authCtx.session.uin, info)
+      lastReportSyncAt = 0
+      scheduleSilentReportRefresh(1200)
     }
     if (songId <= 0) return
 
@@ -1086,7 +1288,8 @@ export default definePlugin(async (ctx) => {
     void publishSettingsViewState(op).catch(() => {})
 
     if (ok) {
-      cachedListeningReport = undefined
+      lastReportSyncAt = 0
+      scheduleSilentReportRefresh(1200)
     }
     return ok
   }
@@ -1669,27 +1872,17 @@ export default definePlugin(async (ctx) => {
     return st as unknown as JsonValue
   })
 
-  registerAction('library.refresh', async (_input, op) => {
-    cachedUserPlaylists = await authManager.withAuthRetry(op, true, (auth) =>
-      libraryApi.listUserPlaylists(auth, op),
-    )
-    return { count: cachedUserPlaylists.length }
-  })
-
-  registerAction('library.syncFavorites', async (input, op) => {
-    const removeStale = Boolean(input?.removeStale)
-    const result = await syncService.syncFavoritesToLocal({ removeStale }, op)
-    const msg = result.skippedRemoval
-      ? `已同步 QQ「我喜欢」：新增 ${result.addedToLocal} 首（远端分页未完全拉取，已跳过删除以保护本地收藏）`
-      : removeStale
-        ? `已镜像同步 QQ「我喜欢」：新增 ${result.addedToLocal} 首，清理 ${result.removedFromLocal} 首`
-        : `已增量同步 QQ「我喜欢」（共 ${result.remoteTotal} 首）：补入本地 ${result.addedToLocal} 首`
-    void ctx.ui.toast({ level: 'success', message: msg }).catch(() => {})
-    await refreshHubState(op, { lastSyncSummary: msg }).catch(() => {})
-    return { ...result, message: msg }
-  })
-
-  registerAction('playlist.open', async (input) => {
+  function buildPlaylistRefFromInput(input: any): {
+    id: string
+    targetRef: ResourceRef
+    details: {
+      title?: string
+      author?: string
+      cover?: string
+      total?: number
+      description?: string
+    }
+  } {
     const ref: ResourceRef | undefined = input?.ref
     const id = String(ref?.id || input?.id || '').trim()
     if (!id) throw new Error('歌单引用无效')
@@ -1697,11 +1890,15 @@ export default definePlugin(async (ctx) => {
       ref?.data && typeof ref.data === 'object' && !Array.isArray(ref.data)
         ? (ref.data as Record<string, any>)
         : {}
-    const cover = String(input?.cover || input?.artworkUrl || existingData.artworkUrl || existingData.cover || '').trim()
+    const cover = String(
+      input?.cover || input?.artworkUrl || existingData.artworkUrl || existingData.cover || '',
+    ).trim()
     const title = String(input?.title || input?.name || existingData.name || existingData.title || '').trim()
     const author = String(input?.author || existingData.author || '').trim()
     const description = String(input?.description || existingData.description || '').trim()
-    const trackCount = Number(input?.total ?? input?.trackCount ?? existingData.trackCount ?? existingData.total ?? 0) || 0
+    const trackCount =
+      Number(input?.total ?? input?.trackCount ?? existingData.trackCount ?? existingData.total ?? 0) ||
+      0
 
     const details = {
       ...(title ? { title } : {}),
@@ -1721,7 +1918,9 @@ export default definePlugin(async (ctx) => {
         ...existingData,
         id,
         ...(input?.dirId ? { dirId: Number(input.dirId) } : {}),
-        ...(input?.isFavoriteDir !== undefined ? { isFavoriteDir: Boolean(input.isFavoriteDir) } : {}),
+        ...(input?.isFavoriteDir !== undefined
+          ? { isFavoriteDir: Boolean(input.isFavoriteDir) }
+          : {}),
         ...(title ? { name: title, title } : {}),
         ...(cover ? { artworkUrl: cover, cover } : {}),
         ...(author ? { author } : {}),
@@ -1729,6 +1928,75 @@ export default definePlugin(async (ctx) => {
         ...(trackCount > 0 ? { trackCount, total: trackCount } : {}),
       },
     }
+
+    return { id, targetRef, details }
+  }
+
+  registerAction('library.refresh', async (_input, op) => {
+    playlistApi.invalidatePlaylistCache()
+    cachedUserPlaylists = await authManager.withAuthRetry(op, true, (auth) =>
+      libraryApi.listUserPlaylists(auth, op),
+    )
+    lastPlaylistsSyncAt = Date.now()
+    await refreshHubState(op, { qqPlaylists: cachedUserPlaylists }).catch(() => {})
+    return { count: cachedUserPlaylists.length }
+  })
+
+  registerAction('library.syncFavorites', async (input, op) => {
+    const removeStale = Boolean(input?.removeStale)
+    const result = await syncService.syncFavoritesToLocal({ removeStale }, op)
+    playlistApi.invalidatePlaylistCache('dir:201')
+    lastPlaylistsSyncAt = 0
+    const msg = result.skippedRemoval
+      ? `已同步 QQ「我喜欢」：新增 ${result.addedToLocal} 首（远端分页未完全拉取，已跳过删除以保护本地收藏）`
+      : removeStale
+        ? `已镜像同步 QQ「我喜欢」：新增 ${result.addedToLocal} 首，清理 ${result.removedFromLocal} 首`
+        : `已增量同步 QQ「我喜欢」（共 ${result.remoteTotal} 首）：补入本地 ${result.addedToLocal} 首`
+    void ctx.ui.toast({ level: 'success', message: msg }).catch(() => {})
+    await refreshHubState(op, { lastSyncSummary: msg }, { forcePlaylists: true }).catch(() => {})
+    return { ...result, message: msg }
+  })
+
+  registerAction('playlist.prefetch', async (input, op) => {
+    try {
+      const { targetRef } = buildPlaylistRefFromInput(input)
+      await authManager
+        .withAuthRetry(op, false, (auth) =>
+          playlistApi.getPlaylistTracks(targetRef, undefined, 100, auth, op),
+        )
+        .catch(() => null)
+      return { ok: true }
+    } catch {
+      return { ok: false }
+    }
+  })
+
+  registerAction('playlist.play', async (input, op) => {
+    const { targetRef } = buildPlaylistRefFromInput(input)
+    const isFav = targetRef.id === 'dir:201' || Boolean(input?.isFavoriteDir)
+    const page = await authManager.withAuthRetry(op, isFav, (auth) =>
+      playlistApi.getPlaylistTracks(targetRef, undefined, 100, auth, op),
+    )
+    if (!page.items.length) {
+      throw new Error('该歌单暂无可播放曲目')
+    }
+    await replaceAndPlayRefs(
+      page.items.map((t) => t.ref),
+      page.items[0]?.ref,
+      op,
+    )
+    return { ok: true, count: page.items.length }
+  })
+
+  registerAction('playlist.open', async (input) => {
+    const { targetRef, details } = buildPlaylistRefFromInput(input)
+    // Start warming first-page cache before host switches to `list.vue` so `playlists.get` hits memory immediately!
+    const prewarmOp = systemOperation()
+    void authManager
+      .withAuthRetry(prewarmOp, false, (auth) =>
+        playlistApi.getPlaylistTracks(targetRef, undefined, 100, auth, prewarmOp),
+      )
+      .catch(() => null)
     await ctx.ui.navigation.open({
       page: 'playlist',
       ref: targetRef,
@@ -1736,6 +2004,29 @@ export default definePlugin(async (ctx) => {
       details,
     } as any)
     return null
+  })
+
+  registerAction('track.likeQq', async (input, op) => {
+    const songMid = String(input?.songMid || '').trim()
+    if (!songMid) throw new Error('歌曲标识无效')
+    const liked = input?.liked !== false
+    await authManager.withAuthRetry(op, true, (auth) =>
+      libraryApi.setTrackLiked(
+        songMid,
+        {
+          ...(input?.songId ? { songId: Number(input.songId) } : {}),
+          ...(input?.songType !== undefined ? { songType: Number(input.songType) } : {}),
+        },
+        liked,
+        auth,
+        op,
+      ),
+    )
+    playlistApi.invalidatePlaylistCache('dir:201')
+    scheduleSilentPlaylistsRefresh(400)
+    const msg = liked ? '已收藏到 QQ音乐「我喜欢」' : '已从 QQ音乐「我喜欢」移除'
+    void ctx.ui.toast({ level: 'success', message: msg }).catch(() => {})
+    return { ok: true, liked, message: msg }
   })
 
   registerAction('playlist.import.open', async () => {
@@ -1841,7 +2132,28 @@ export default definePlugin(async (ctx) => {
     const tab: HubViewState['activeTab'] = ['explore', 'report', 'library', 'settings'].includes(rawTab)
       ? rawTab
       : hubState.activeTab
-    await refreshHubState(op, { activeTab: tab, openSeq: Date.now() }, { interactive: true })
+    const rawPending = input?.pendingExploreTarget
+    const pendingExploreTarget: HubViewState['pendingExploreTarget'] =
+      rawPending &&
+      typeof rawPending === 'object' &&
+      (rawPending.kind === 'artist' || rawPending.kind === 'album') &&
+      typeof rawPending.mid === 'string' &&
+      rawPending.mid.trim()
+        ? {
+            ...rawPending,
+            mid: rawPending.mid.trim(),
+            seq: Date.now(),
+          }
+        : undefined
+    await refreshHubState(
+      op,
+      {
+        activeTab: tab,
+        openSeq: Date.now(),
+        ...(pendingExploreTarget ? { pendingExploreTarget } : {}),
+      },
+      { interactive: true },
+    )
     await ctx.ui.pages.open('hub')
     return null
   })
@@ -1892,20 +2204,41 @@ export default definePlugin(async (ctx) => {
       patch.artistDetail = undefined
       patch.albumDetail = undefined
       patch.searchResults = undefined
+      patch.pendingExploreTarget = undefined
     }
+    const force = Boolean(input?.force)
+    const effectiveTab = patch.activeTab ?? hubState.activeTab
     const st = await refreshHubState(op, patch, {
       interactive: true,
       ensureLibraryRead: Boolean(input?.ensureLibraryRead),
+      forcePlaylists: force,
+      forceReport: force && effectiveTab === 'report',
     })
+    return st as unknown as JsonValue
+  })
+
+  registerAction('hub.poll', async (input, op) => {
+    const rawTab = input?.tab === 'sync' ? 'library' : input?.tab
+    const targetTab: HubViewState['activeTab'] = ['explore', 'report', 'library', 'settings'].includes(
+      rawTab,
+    )
+      ? rawTab
+      : hubState.activeTab
+    const st = await refreshHubState(
+      op,
+      { activeTab: targetTab },
+      {
+        forcePlaylists: targetTab === 'library',
+        forceReport: targetTab === 'report',
+        silent: true,
+      },
+    )
     return st as unknown as JsonValue
   })
 
   registerAction('hub.refreshReport', async (_input, op) => {
     await flushActiveListeningCheckpoint(op, 5).catch(() => {})
-    const report = await authManager.withAuthRetry(op, true, (auth) =>
-      listeningService.fetchListeningReport(auth, op),
-    )
-    cachedListeningReport = report
+    const report = await syncListeningReportCached(op, true, true)
     const st = await refreshHubState(
       op,
       { activeTab: 'report', listeningReport: report },
@@ -1936,6 +2269,64 @@ export default definePlugin(async (ctx) => {
     return { ok: true, count: detail.tracks.length }
   })
 
+  registerAction('hub.fetchProfileCard', async (input, op) => {
+    const cardId = String(input?.cardId || input?.card?.id || '').trim()
+    const card: QqListeningProfileCard | undefined =
+      (input?.card && typeof input.card === 'object' && input.card.id ? input.card : undefined) ||
+      cachedListeningReport?.profileCards.find((c) => c.id === cardId)
+    if (!card) throw new Error('未找到对应的听歌排行卡片')
+    const authCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+    const cleanUin = String(authCtx.session?.uin || 'guest').replace(/^o+/i, '').trim()
+    const cacheKey = `${cleanUin}:${card.id}`
+    const cached = profileCardDetailCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.detail as unknown as JsonValue
+    }
+    const detail = await authManager.withAuthRetry(op, true, (auth) =>
+      listeningService.fetchProfileCardDetail(card, auth, op),
+    )
+    const payload = {
+      cardId: detail.cardId,
+      title: detail.title,
+      subtitle: detail.subtitle,
+      coverUrl: card.coverUrl || '',
+      tracks: detail.tracks,
+    }
+    profileCardDetailCache.set(cacheKey, {
+      detail: payload,
+      expiresAt: Date.now() + 60_000,
+    })
+    return payload as unknown as JsonValue
+  })
+
+  registerAction('hub.fetchPlaylistTracks', async (input, op) => {
+    const { id, targetRef } = buildPlaylistRefFromInput(input)
+    const isFav = id === 'dir:201' || Boolean(input?.isFavoriteDir)
+    const page = await authManager.withAuthRetry(op, isFav, (auth) =>
+      playlistApi.getPlaylistTracks(
+        targetRef,
+        input?.cursor ? String(input.cursor) : undefined,
+        100,
+        auth,
+        op,
+      ),
+    )
+    return {
+      id,
+      title: page.name || String(input?.title || ''),
+      cover: page.playlist?.artworkUrl || String(input?.cover || ''),
+      author: page.playlist?.author || String(input?.author || ''),
+      description: page.playlist?.description || String(input?.description || ''),
+      trackCount:
+        page.playlist?.trackCount || Number(input?.trackCount || 0) || page.items.length,
+      tracks: page.hubTracks,
+      ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}),
+    } as unknown as JsonValue
+  })
+
   registerAction('hub.searchArtistsAlbums', async (input, op) => {
     const keyword = String(input?.query || '').trim()
     if (!keyword) return null
@@ -1944,6 +2335,7 @@ export default definePlugin(async (ctx) => {
       activeTab: 'explore',
       artistDetail: undefined,
       albumDetail: undefined,
+      pendingExploreTarget: undefined,
       searchResults: {
         keyword,
         artists: res.artists,
@@ -1972,6 +2364,21 @@ export default definePlugin(async (ctx) => {
     return { ok: true, name: detail.artist.name }
   })
 
+  registerAction('hub.fetchArtistDetail', async (input, op) => {
+    const key = String(input?.singerMid || '').trim()
+    if (!key) throw new Error('歌手标识不能为空')
+    const limit = Math.max(1, Math.min(50, Number(input?.limit) || 30))
+    const detail = await authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getArtistDetail(key, limit, auth, op),
+    )
+    if (!detail) throw new Error(`未找到歌手「${key}」的信息`)
+    return {
+      artist: detail.artist,
+      topTracks: detail.topTracks.map((t) => toSerializedHubTrack(ctx.plugin.id, t)),
+      albums: detail.albums,
+    } as unknown as JsonValue
+  })
+
   registerAction('hub.exploreAlbum', async (input, op) => {
     const albumMid = String(input?.albumMid || '').trim()
     if (!albumMid) throw new Error('专辑标识不能为空')
@@ -1987,6 +2394,19 @@ export default definePlugin(async (ctx) => {
       },
     })
     return { ok: true, title: detail.album.title }
+  })
+
+  registerAction('hub.fetchAlbumDetail', async (input, op) => {
+    const albumMid = String(input?.albumMid || '').trim()
+    if (!albumMid) throw new Error('专辑标识不能为空')
+    const detail = await authManager.withAuthRetry(op, false, (auth) =>
+      catalogApi.getAlbumDetail(albumMid, 1, 100, auth, op),
+    )
+    if (!detail) throw new Error('未找到对应专辑详情')
+    return {
+      album: detail.album,
+      tracks: detail.tracks.map((t) => toSerializedHubTrack(ctx.plugin.id, t)),
+    } as unknown as JsonValue
   })
 
   registerAction('hub.playTracks', async (input, op) => {
@@ -2021,9 +2441,15 @@ export default definePlugin(async (ctx) => {
       },
       op,
     )
+    if (input?.targetTid) {
+      playlistApi.invalidatePlaylistCache(String(input.targetTid))
+    } else {
+      playlistApi.invalidatePlaylistCache()
+    }
     cachedUserPlaylists = await authManager
       .withAuthRetry(op, true, (auth) => libraryApi.listUserPlaylists(auth, op))
       .catch(() => cachedUserPlaylists)
+    lastPlaylistsSyncAt = Date.now()
 
     const msg =
       `已推送 ${res.pushedCount} 首 QQ音乐曲目至「${res.targetName}」` +
@@ -2041,18 +2467,26 @@ export default definePlugin(async (ctx) => {
     cachedUserPlaylists = await authManager
       .withAuthRetry(op, true, (auth) => libraryApi.listUserPlaylists(auth, op))
       .catch(() => [created, ...cachedUserPlaylists])
+    lastPlaylistsSyncAt = Date.now()
     await refreshHubState(op, { qqPlaylists: cachedUserPlaylists })
     return { ok: true, playlist: created } as unknown as JsonValue
   })
 
   registerAction('hub.deleteQqPlaylist', async (input, op) => {
     const dirId = Number(input?.dirId || 0)
+    const deleted = cachedUserPlaylists.find((p) => p.dirId === dirId)
     await authManager.withAuthRetry(op, true, (auth) =>
       libraryApi.deleteOwnedPlaylist(dirId, auth, op),
     )
+    if (deleted?.id) {
+      playlistApi.invalidatePlaylistCache(deleted.id)
+    } else {
+      playlistApi.invalidatePlaylistCache()
+    }
     cachedUserPlaylists = await authManager
       .withAuthRetry(op, true, (auth) => libraryApi.listUserPlaylists(auth, op))
       .catch(() => cachedUserPlaylists.filter((p) => p.dirId !== dirId))
+    lastPlaylistsSyncAt = Date.now()
     await refreshHubState(op, { qqPlaylists: cachedUserPlaylists })
     return { ok: true }
   })
@@ -2244,6 +2678,14 @@ export default definePlugin(async (ctx) => {
   )
 
   ctx.effects.add(() => {
+    if (silentPlaylistsTimer) {
+      clearTimeout(silentPlaylistsTimer)
+      silentPlaylistsTimer = null
+    }
+    if (silentReportTimer) {
+      clearTimeout(silentReportTimer)
+      silentReportTimer = null
+    }
     void radioController.stop(false).catch(() => {})
   })
 })

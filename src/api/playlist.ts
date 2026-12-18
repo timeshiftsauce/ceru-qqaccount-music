@@ -12,13 +12,23 @@ import { FAVORITES_DIR_ID, PROVIDER_ID } from '../constants.js'
 import { decodeHtmlEntities, ensureHttpsUrl } from '../crypto/hash.js'
 import type { AuthCallContext, QqCatalogApi } from './catalog.js'
 import { QqApiError, type QqMusicClient } from './client.js'
+import type { HubSerializedTrack } from '../types.js'
 import {
   normalizeQqPlaylist,
   normalizeQqSong,
   toCategoryEntity,
   toMusicTrack,
   toPlaylistEntity,
+  toSerializedHubTrack,
 } from './normalizer.js'
+
+const PLAYLIST_FIRST_PAGE_TTL_MS = 90_000
+const MAX_FIRST_PAGE_CACHE_ENTRIES = 64
+
+export type CachedPlaylistTrackPage = PlaylistTrackPage & {
+  items: MusicTrack[]
+  hubTracks: HubSerializedTrack[]
+}
 
 const CURATED_HOT_CATEGORY_IDS = new Set([
   6, // 流行
@@ -47,12 +57,41 @@ export class QqPlaylistAndChartApi {
   private cachedCategories: { items: ContentEntity[]; expiresAt: number } | null = null
   private cachedCharts: { items: MusicChart[]; periods: Map<string, string>; expiresAt: number } | null =
     null
+  private firstPageCache = new Map<string, { result: CachedPlaylistTrackPage; expiresAt: number }>()
+  private inflightFirstPage = new Map<string, Promise<CachedPlaylistTrackPage>>()
+  private cacheEpochs = new Map<string, number>()
 
   constructor(
     private readonly client: QqMusicClient,
     private readonly catalog: QqCatalogApi,
     private readonly pluginId: string,
   ) {}
+
+  invalidatePlaylistCache(idOrDir?: string): void {
+    if (!idOrDir) {
+      this.firstPageCache.clear()
+      for (const k of this.cacheEpochs.keys()) {
+        this.cacheEpochs.set(k, (this.cacheEpochs.get(k) || 0) + 1)
+      }
+      this.cacheEpochs.set('*', (this.cacheEpochs.get('*') || 0) + 1)
+      return
+    }
+    const clean = idOrDir.trim()
+    const suffix = `:${clean}`
+    for (const key of this.firstPageCache.keys()) {
+      if (key.endsWith(suffix)) {
+        this.firstPageCache.delete(key)
+      }
+    }
+    this.cacheEpochs.set(clean, (this.cacheEpochs.get(clean) || 0) + 1)
+  }
+
+  hasFirstPageCached(idOrDir: string, uin?: string): boolean {
+    const clean = idOrDir.trim()
+    const key = `${String(uin || '').replace(/^o+/i, '').trim() || 'guest'}:${clean}`
+    const hit = this.firstPageCache.get(key)
+    return Boolean(hit && hit.expiresAt > Date.now())
+  }
 
   /**
    * Resolves a user-supplied QQ Music playlist ID, URL, share text, or short link (`c6.y.qq.com` / `c.y.qq.com`)
@@ -362,6 +401,35 @@ export class QqPlaylistAndChartApi {
     }
   }
 
+  private applyPlaylistOverlay(
+    cached: CachedPlaylistTrackPage,
+    refData: Record<string, any>,
+  ): CachedPlaylistTrackPage {
+    const preCover = ensureHttpsUrl(String(refData.artworkUrl || refData.cover || '').trim())
+    const preTitle = decodeHtmlEntities(String(refData.name || refData.title || '').trim())
+    const preAuthor = decodeHtmlEntities(String(refData.author || '').trim())
+    const preDesc = decodeHtmlEntities(String(refData.description || '').trim())
+    const preCount = Math.max(0, Number(refData.trackCount || 0) || 0)
+    const playlist = cached.playlist ? { ...cached.playlist } : {}
+    if (preCover && !playlist.artworkUrl) {
+      playlist.artworkUrl = preCover
+    }
+    if (preAuthor && !playlist.author) {
+      playlist.author = preAuthor
+    }
+    if (preDesc && !playlist.description) {
+      playlist.description = preDesc
+    }
+    if (preCount > 0 && !playlist.trackCount) {
+      playlist.trackCount = preCount
+    }
+    return {
+      ...cached,
+      name: cached.name || preTitle,
+      playlist,
+    }
+  }
+
   /**
    * Fetches paginated playlist tracks (`CgiGetDiss`, 100 tracks/page) supporting:
    * - Public / collected / AI playlists by integer `disstid`
@@ -375,7 +443,7 @@ export class QqPlaylistAndChartApi {
     auth: AuthCallContext,
     operation: OperationContext,
     options?: { accountScopedTracks?: boolean; connectionId?: string },
-  ): Promise<PlaylistTrackPage & { items: MusicTrack[] }> {
+  ): Promise<CachedPlaylistTrackPage> {
     const rawValue =
       typeof resourceOrValue === 'string' ? resourceOrValue : String(resourceOrValue.id || '')
     const refData =
@@ -398,39 +466,49 @@ export class QqPlaylistAndChartApi {
       throw new QqApiError('INVALID_INPUT', '无效的 QQ音乐歌单 ID')
     }
 
-    const param: Record<string, unknown> = {
-      disstid: disstidNum, // MUST be JSON integer to avoid code 10004!
-      dirid: isFavDir ? FAVORITES_DIR_ID : Number(refData.dirId || 0),
-      tag: 1,
-      song_begin: songBegin,
-      song_num: limit,
-      userinfo: 1,
-      orderlist: 1,
-      onlysonglist: page > 1 ? 1 : 0,
-      ...(isFavDir && auth.session?.encryptUin ? { enc_host_uin: auth.session.encryptUin } : {}),
+    const targetToken = isFavDir ? 'dir:201' : String(disstidNum)
+    const cleanUin = String(auth.session?.uin || '').replace(/^o+/i, '').trim() || 'guest'
+    const cacheKey = `${cleanUin}:${targetToken}`
+    const cacheable = page === 1 && limit === 100 && !options?.accountScopedTracks
+
+    if (cacheable) {
+      const cached = this.firstPageCache.get(cacheKey)
+      if (cached && cached.expiresAt > Date.now()) {
+        // LRU bump
+        this.firstPageCache.delete(cacheKey)
+        this.firstPageCache.set(cacheKey, cached)
+        return this.applyPlaylistOverlay(cached.result, refData)
+      }
+      if (cached) {
+        this.firstPageCache.delete(cacheKey)
+      }
+
+      const existingInflight = this.inflightFirstPage.get(cacheKey)
+      if (existingInflight) {
+        const res = await existingInflight
+        operation.signal.throwIfAborted()
+        return this.applyPlaylistOverlay(res, refData)
+      }
     }
 
-    let data: any
-    try {
-      data = await this.client.rpc<any>(
-        {
-          module: 'music.srfDissInfo.DissInfo',
-          method: 'CgiGetDiss',
-          param,
-        },
-        {
-          // Attach Web credentials when signed in (required for AI playlists disstype=3 & private playlists),
-          // and Android guest profile when signed out!
-          platform: auth.session?.musickey ? 'web' : 'android',
-          session: auth.session,
-          credential: auth.credential,
-          operation,
-        },
-      )
-    } catch (error) {
-      operation.signal.throwIfAborted()
-      // Guest fallback to Android profile if Web rejected public playlist
-      if (auth.session && !isFavDir) {
+    const epochAtStart =
+      (this.cacheEpochs.get(targetToken) || 0) + (this.cacheEpochs.get('*') || 0)
+
+    const fetchPromise = (async (): Promise<CachedPlaylistTrackPage> => {
+      const param: Record<string, unknown> = {
+        disstid: disstidNum, // MUST be JSON integer to avoid code 10004!
+        dirid: isFavDir ? FAVORITES_DIR_ID : Number(refData.dirId || 0),
+        tag: 1,
+        song_begin: songBegin,
+        song_num: limit,
+        userinfo: 1,
+        orderlist: 1,
+        onlysonglist: page > 1 ? 1 : 0,
+        ...(isFavDir && auth.session?.encryptUin ? { enc_host_uin: auth.session.encryptUin } : {}),
+      }
+
+      let data: any
+      try {
         data = await this.client.rpc<any>(
           {
             module: 'music.srfDissInfo.DissInfo',
@@ -438,77 +516,131 @@ export class QqPlaylistAndChartApi {
             param,
           },
           {
-            platform: 'android',
+            // Attach Web credentials when signed in (required for AI playlists disstype=3 & private playlists),
+            // and Android guest profile when signed out!
+            platform: auth.session?.musickey ? 'web' : 'android',
+            session: auth.session,
+            credential: auth.credential,
             operation,
           },
         )
-      } else {
-        throw error
+      } catch (error) {
+        operation.signal.throwIfAborted()
+        // Guest fallback to Android profile if Web rejected public playlist
+        if (auth.session && !isFavDir) {
+          data = await this.client.rpc<any>(
+            {
+              module: 'music.srfDissInfo.DissInfo',
+              method: 'CgiGetDiss',
+              param,
+            },
+            {
+              platform: 'android',
+              operation,
+            },
+          )
+        } else {
+          throw error
+        }
+      }
+
+      const dirinfo = data?.dirinfo || {}
+      const rawSongs = asArray(data?.songlist)
+      const declaredTotal = Math.max(
+        0,
+        Number(data?.total_song_num ?? dirinfo?.songnum ?? refData.trackCount ?? 0),
+      )
+      const hasMoreFlag = data?.hasmore !== undefined ? Number(data.hasmore) > 0 : undefined
+
+      const seen = new Set<string>()
+      const items: MusicTrack[] = []
+      const hubTracks: HubSerializedTrack[] = []
+      for (const raw of rawSongs) {
+        const info = normalizeQqSong(raw)
+        if (!info || seen.has(info.songMid)) continue
+        seen.add(info.songMid)
+        this.catalog.cacheTrack(info)
+        items.push(
+          toMusicTrack(this.pluginId, info, {
+            accountScoped: options?.accountScopedTracks,
+            connectionId: options?.connectionId,
+          }),
+        )
+        hubTracks.push(toSerializedHubTrack(this.pluginId, info))
+      }
+
+      // Stop paging immediately if upstream returned empty `rawSongs`, `hasmore <= 0`, or reached `declaredTotal`
+      const hasNextPage =
+        rawSongs.length > 0 &&
+        (hasMoreFlag !== undefined
+          ? hasMoreFlag
+          : declaredTotal > 0
+            ? songBegin + rawSongs.length < declaredTotal
+            : rawSongs.length >= limit)
+
+      const title =
+        decodeHtmlEntities(
+          String(dirinfo?.title || refData.name || refData.title || (isFavDir ? '我喜欢' : '')).trim(),
+        ) || `QQ音乐歌单 ${resolvedId}`
+      // Prefer pre-supplied `refData.artworkUrl`/`cover` first so the host playlist view reuses the
+      // exact HTTPS image URL already decoded in Chromium's memory cache instead of re-downloading!
+      const artworkUrl = ensureHttpsUrl(
+        refData.artworkUrl ||
+          refData.cover ||
+          dirinfo?.picurl ||
+          dirinfo?.picurl2 ||
+          items[0]?.metadata.artworkUrl ||
+          '',
+      )
+      const author = decodeHtmlEntities(
+        String(dirinfo?.creator?.nick || dirinfo?.creator?.name || refData.author || '').trim(),
+      )
+      const description = decodeHtmlEntities(
+        String(dirinfo?.desc || refData.description || '').trim(),
+      )
+
+      const pageResult: CachedPlaylistTrackPage = {
+        name: title,
+        items,
+        hubTracks,
+        playlist: {
+          trackCount: declaredTotal || songBegin + items.length,
+          ...(artworkUrl ? { artworkUrl } : {}),
+          ...(author ? { author } : {}),
+          ...(description ? { description } : {}),
+        },
+        ...(declaredTotal > 0 ? { totalEstimate: declaredTotal } : {}),
+        ...(hasNextPage ? { nextCursor: String(page + 1) } : {}),
+      }
+
+      const epochAfter =
+        (this.cacheEpochs.get(targetToken) || 0) + (this.cacheEpochs.get('*') || 0)
+      if (cacheable && epochAfter === epochAtStart) {
+        if (this.firstPageCache.size >= MAX_FIRST_PAGE_CACHE_ENTRIES) {
+          const oldest = this.firstPageCache.keys().next().value
+          if (oldest) this.firstPageCache.delete(oldest)
+        }
+        this.firstPageCache.set(cacheKey, {
+          result: pageResult,
+          expiresAt: Date.now() + PLAYLIST_FIRST_PAGE_TTL_MS,
+        })
+      }
+
+      return pageResult
+    })()
+
+    if (cacheable) {
+      this.inflightFirstPage.set(cacheKey, fetchPromise)
+      try {
+        return await fetchPromise
+      } finally {
+        if (this.inflightFirstPage.get(cacheKey) === fetchPromise) {
+          this.inflightFirstPage.delete(cacheKey)
+        }
       }
     }
 
-    const dirinfo = data?.dirinfo || {}
-    const rawSongs = asArray(data?.songlist)
-    const declaredTotal = Math.max(0, Number(data?.total_song_num ?? dirinfo?.songnum ?? refData.trackCount ?? 0))
-    const hasMoreFlag = data?.hasmore !== undefined ? Number(data.hasmore) > 0 : undefined
-
-    const seen = new Set<string>()
-    const items: MusicTrack[] = []
-    for (const raw of rawSongs) {
-      const info = normalizeQqSong(raw)
-      if (!info || seen.has(info.songMid)) continue
-      seen.add(info.songMid)
-      this.catalog.cacheTrack(info)
-      items.push(
-        toMusicTrack(this.pluginId, info, {
-          accountScoped: options?.accountScopedTracks,
-          connectionId: options?.connectionId,
-        }),
-      )
-    }
-
-    // Stop paging immediately if upstream returned empty `rawSongs`, `hasmore <= 0`, or reached `declaredTotal`
-    const hasNextPage =
-      rawSongs.length > 0 &&
-      (hasMoreFlag !== undefined
-        ? hasMoreFlag
-        : declaredTotal > 0
-          ? songBegin + rawSongs.length < declaredTotal
-          : rawSongs.length >= limit)
-
-    const title =
-      decodeHtmlEntities(
-        String(dirinfo?.title || refData.name || refData.title || (isFavDir ? '我喜欢' : '')).trim(),
-      ) || `QQ音乐歌单 ${resolvedId}`
-    // Prefer pre-supplied `refData.artworkUrl`/`cover` first so the host playlist view reuses the
-    // exact HTTPS image URL already decoded in Chromium's memory cache instead of re-downloading!
-    const artworkUrl = ensureHttpsUrl(
-      refData.artworkUrl ||
-        refData.cover ||
-        dirinfo?.picurl ||
-        dirinfo?.picurl2 ||
-        items[0]?.metadata.artworkUrl ||
-        '',
-    )
-    const author = decodeHtmlEntities(
-      String(dirinfo?.creator?.nick || dirinfo?.creator?.name || refData.author || '').trim(),
-    )
-    const description = decodeHtmlEntities(
-      String(dirinfo?.desc || refData.description || '').trim(),
-    )
-
-    return {
-      name: title,
-      items,
-      playlist: {
-        trackCount: declaredTotal || songBegin + items.length,
-        ...(artworkUrl ? { artworkUrl } : {}),
-        ...(author ? { author } : {}),
-        ...(description ? { description } : {}),
-      },
-      ...(declaredTotal > 0 ? { totalEstimate: declaredTotal } : {}),
-      ...(hasNextPage ? { nextCursor: String(page + 1) } : {}),
-    }
+    return fetchPromise
   }
 
   // ==================== Leaderboards / Charts ====================

@@ -52,8 +52,41 @@ function formatCommentTime(unixSeconds: unknown): string {
   return `${yyyy}-${mm}-${dd} ${hh}:${mi}`
 }
 
+const CATALOG_DETAIL_TTL_MS = 5 * 60 * 1000
+const MAX_CATALOG_DETAIL_CACHE = 48
+
 export class QqCatalogApi {
   private readonly trackInfoCache = new Map<string, { info: NormalizedTrackInfo; expiresAt: number }>()
+  private readonly artistDetailCache = new Map<
+    string,
+    {
+      value: {
+        artist: QqArtistSummary
+        topTracks: NormalizedTrackInfo[]
+        albums: QqAlbumSummary[]
+      }
+      expiresAt: number
+    }
+  >()
+  private readonly inflightArtistDetail = new Map<
+    string,
+    Promise<{
+      artist: QqArtistSummary
+      topTracks: NormalizedTrackInfo[]
+      albums: QqAlbumSummary[]
+    } | null>
+  >()
+  private readonly albumDetailCache = new Map<
+    string,
+    {
+      value: { album: QqAlbumSummary; tracks: NormalizedTrackInfo[]; total: number }
+      expiresAt: number
+    }
+  >()
+  private readonly inflightAlbumDetail = new Map<
+    string,
+    Promise<{ album: QqAlbumSummary; tracks: NormalizedTrackInfo[]; total: number } | null>
+  >()
 
   constructor(
     private readonly client: QqMusicClient,
@@ -677,81 +710,120 @@ export class QqCatalogApi {
       singerMid = fallbackSummary.mid
     }
 
-    const [detailResp, songsResp, albumsResp] = await this.client.batchRpc(
-      [
-        {
-          module: 'music.musichallSinger.SingerInfoInter',
-          method: 'GetSingerDetail',
-          param: {
-            singer_mids: [singerMid],
-            group_singer: 1,
-            wiki_singer: 1,
-            ex_singer: 1,
-            pic: 1,
-            photos: 0,
-          },
-        },
-        {
-          module: 'musichall.song_list_server',
-          method: 'GetSingerSongList',
-          param: {
-            singerMid,
-            order: 1,
-            number: Math.max(1, Math.min(50, limit || 25)),
-            begin: 0,
-          },
-        },
-        {
-          module: 'music.musichallAlbum.AlbumListServer',
-          method: 'GetAlbumList',
-          param: {
-            singerMid,
-            order: 1,
-            number: 18,
-            begin: 0,
-          },
-        },
-      ],
-      {
-        platform: auth.session ? 'web' : 'webAnon',
-        session: auth.session,
-        credential: auth.credential,
-        operation,
-      },
-    )
-
-    const singerNode = asArray(detailResp?.data?.singer_list)[0]
-    const basic = singerNode?.basic_info || {}
-    const ex = singerNode?.ex_info || {}
-
-    const artist: QqArtistSummary = {
-      id: Number(basic.singer_id || fallbackSummary?.id || 0),
-      mid: singerMid,
-      name:
-        decodeHtmlEntities(String(basic.name || fallbackSummary?.name || singerMid).trim()) ||
-        singerMid,
-      avatarUrl:
-        ensureHttpsUrl(singerNode?.pic?.pic || fallbackSummary?.avatarUrl || '') ||
-        buildSingerAvatarUrl(singerMid, 500),
-      songCount: Number(songsResp?.data?.totalNum || fallbackSummary?.songCount || 0),
-      albumCount: Number(albumsResp?.data?.total || fallbackSummary?.albumCount || 0),
-      description: decodeHtmlEntities(String(ex.desc || '').trim()) || undefined,
+    const cappedLimit = Math.max(1, Math.min(50, limit || 25))
+    const cacheKey = `${singerMid}:${cappedLimit}`
+    const cached = this.artistDetailCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      this.artistDetailCache.delete(cacheKey)
+      this.artistDetailCache.set(cacheKey, cached)
+      return cached.value
+    }
+    if (cached) {
+      this.artistDetailCache.delete(cacheKey)
     }
 
-    const topTracks: NormalizedTrackInfo[] = []
-    for (const row of asArray(songsResp?.data?.songList)) {
-      const info = normalizeQqSong(row?.songInfo || row)
-      if (info) {
-        this.cacheTrack(info)
-        topTracks.push(info)
+    const existingInflight = this.inflightArtistDetail.get(cacheKey)
+    if (existingInflight) {
+      const res = await existingInflight
+      operation.signal.throwIfAborted()
+      return res
+    }
+
+    const fetchPromise = (async () => {
+      const [detailResp, songsResp, albumsResp] = await this.client.batchRpc(
+        [
+          {
+            module: 'music.musichallSinger.SingerInfoInter',
+            method: 'GetSingerDetail',
+            param: {
+              singer_mids: [singerMid],
+              group_singer: 1,
+              wiki_singer: 1,
+              ex_singer: 1,
+              pic: 1,
+              photos: 0,
+            },
+          },
+          {
+            module: 'musichall.song_list_server',
+            method: 'GetSingerSongList',
+            param: {
+              singerMid,
+              order: 1,
+              number: cappedLimit,
+              begin: 0,
+            },
+          },
+          {
+            module: 'music.musichallAlbum.AlbumListServer',
+            method: 'GetAlbumList',
+            param: {
+              singerMid,
+              order: 1,
+              number: 18,
+              begin: 0,
+            },
+          },
+        ],
+        {
+          platform: auth.session ? 'web' : 'webAnon',
+          session: auth.session,
+          credential: auth.credential,
+          operation,
+        },
+      )
+
+      const singerNode = asArray(detailResp?.data?.singer_list)[0]
+      const basic = singerNode?.basic_info || {}
+      const ex = singerNode?.ex_info || {}
+
+      const artist: QqArtistSummary = {
+        id: Number(basic.singer_id || fallbackSummary?.id || 0),
+        mid: singerMid,
+        name:
+          decodeHtmlEntities(String(basic.name || fallbackSummary?.name || singerMid).trim()) ||
+          singerMid,
+        avatarUrl:
+          ensureHttpsUrl(singerNode?.pic?.pic || fallbackSummary?.avatarUrl || '') ||
+          buildSingerAvatarUrl(singerMid, 500),
+        songCount: Number(songsResp?.data?.totalNum || fallbackSummary?.songCount || 0),
+        albumCount: Number(albumsResp?.data?.total || fallbackSummary?.albumCount || 0),
+        description: decodeHtmlEntities(String(ex.desc || '').trim()) || undefined,
+      }
+
+      const topTracks: NormalizedTrackInfo[] = []
+      for (const row of asArray(songsResp?.data?.songList)) {
+        const info = normalizeQqSong(row?.songInfo || row)
+        if (info) {
+          this.cacheTrack(info)
+          topTracks.push(info)
+        }
+      }
+
+      const albums: QqAlbumSummary[] = asArray(albumsResp?.data?.albumList)
+        .map(normalizeAlbumSummary)
+        .filter((x): x is QqAlbumSummary => x !== null)
+
+      const value = { artist, topTracks, albums }
+      if (this.artistDetailCache.size >= MAX_CATALOG_DETAIL_CACHE) {
+        const oldest = this.artistDetailCache.keys().next().value
+        if (oldest) this.artistDetailCache.delete(oldest)
+      }
+      this.artistDetailCache.set(cacheKey, {
+        value,
+        expiresAt: Date.now() + CATALOG_DETAIL_TTL_MS,
+      })
+      return value
+    })()
+
+    this.inflightArtistDetail.set(cacheKey, fetchPromise)
+    try {
+      return await fetchPromise
+    } finally {
+      if (this.inflightArtistDetail.get(cacheKey) === fetchPromise) {
+        this.inflightArtistDetail.delete(cacheKey)
       }
     }
-
-    const albums: QqAlbumSummary[] = asArray(albumsResp?.data?.albumList)
-      .map(normalizeAlbumSummary)
-      .filter((x): x is QqAlbumSummary => x !== null)
-
-    return { artist, topTracks, albums }
   }
 
   async getAlbumDetail(
@@ -764,65 +836,104 @@ export class QqCatalogApi {
     const clean = albumMidOrId.trim()
     if (!clean) return null
     const isNumeric = /^\d+$/.test(clean)
-    const begin = Math.max(0, (Math.max(1, page) - 1) * Math.max(1, limit || 50))
+    const normalizedPage = Math.max(1, page)
     const num = Math.max(1, Math.min(100, limit || 50))
+    const begin = Math.max(0, (normalizedPage - 1) * num)
 
-    const [infoResp, songsResp] = await this.client.batchRpc(
-      [
-        {
-          module: 'music.musichallAlbum.AlbumInfoServer',
-          method: 'GetAlbumDetail',
-          param: isNumeric ? { albumId: Number(clean) } : { albumMId: clean },
-        },
-        {
-          module: 'music.musichallAlbum.AlbumSongList',
-          method: 'GetAlbumSongList',
-          param: {
-            ...(isNumeric ? { albumId: Number(clean) } : { albumMid: clean }),
-            begin,
-            num,
+    const cacheKey = `${clean}:${normalizedPage}:${num}`
+    const cached = this.albumDetailCache.get(cacheKey)
+    if (cached && cached.expiresAt > Date.now()) {
+      this.albumDetailCache.delete(cacheKey)
+      this.albumDetailCache.set(cacheKey, cached)
+      return cached.value
+    }
+    if (cached) {
+      this.albumDetailCache.delete(cacheKey)
+    }
+
+    const existingInflight = this.inflightAlbumDetail.get(cacheKey)
+    if (existingInflight) {
+      const res = await existingInflight
+      operation.signal.throwIfAborted()
+      return res
+    }
+
+    const fetchPromise = (async () => {
+      const [infoResp, songsResp] = await this.client.batchRpc(
+        [
+          {
+            module: 'music.musichallAlbum.AlbumInfoServer',
+            method: 'GetAlbumDetail',
+            param: isNumeric ? { albumId: Number(clean) } : { albumMId: clean },
           },
+          {
+            module: 'music.musichallAlbum.AlbumSongList',
+            method: 'GetAlbumSongList',
+            param: {
+              ...(isNumeric ? { albumId: Number(clean) } : { albumMid: clean }),
+              begin,
+              num,
+            },
+          },
+        ],
+        {
+          platform: auth.session ? 'web' : 'webAnon',
+          session: auth.session,
+          credential: auth.credential,
+          operation,
         },
-      ],
-      {
-        platform: auth.session ? 'web' : 'webAnon',
-        session: auth.session,
-        credential: auth.credential,
-        operation,
-      },
-    )
+      )
 
-    const basic = infoResp?.data?.basicInfo || {}
-    const singers = asArray(infoResp?.data?.singer?.singerList)
-    const albumMid = String(basic.albumMid || (!isNumeric ? clean : '')).trim()
-    const album: QqAlbumSummary = {
-      id: Number(basic.albumID || (isNumeric ? clean : 0)),
-      mid: albumMid,
-      title: decodeHtmlEntities(String(basic.albumName || '未知专辑').trim()),
-      artistName: decodeHtmlEntities(
-        singers.map((s: any) => s?.name || s?.title).filter(Boolean).join(' / '),
-      ),
-      artistMid: String(singers[0]?.mid || '').trim() || undefined,
-      artworkUrl: buildAlbumCoverUrl(albumMid, 500),
-      releaseDate: String(basic.publishDate || '').trim() || undefined,
-      company: decodeHtmlEntities(String(infoResp?.data?.company?.name || '').trim()) || undefined,
-      description: decodeHtmlEntities(String(basic.desc || '').trim()) || undefined,
-      songCount: Number(songsResp?.data?.totalNum || 0),
-    }
-
-    const tracks: NormalizedTrackInfo[] = []
-    for (const row of asArray(songsResp?.data?.songList)) {
-      const info = normalizeQqSong(row?.songInfo || row)
-      if (info) {
-        this.cacheTrack(info)
-        tracks.push(info)
+      const basic = infoResp?.data?.basicInfo || {}
+      const singers = asArray(infoResp?.data?.singer?.singerList)
+      const albumMid = String(basic.albumMid || (!isNumeric ? clean : '')).trim()
+      const album: QqAlbumSummary = {
+        id: Number(basic.albumID || (isNumeric ? clean : 0)),
+        mid: albumMid,
+        title: decodeHtmlEntities(String(basic.albumName || '未知专辑').trim()),
+        artistName: decodeHtmlEntities(
+          singers.map((s: any) => s?.name || s?.title).filter(Boolean).join(' / '),
+        ),
+        artistMid: String(singers[0]?.mid || '').trim() || undefined,
+        artworkUrl: buildAlbumCoverUrl(albumMid, 500),
+        releaseDate: String(basic.publishDate || '').trim() || undefined,
+        company: decodeHtmlEntities(String(infoResp?.data?.company?.name || '').trim()) || undefined,
+        description: decodeHtmlEntities(String(basic.desc || '').trim()) || undefined,
+        songCount: Number(songsResp?.data?.totalNum || 0),
       }
-    }
 
-    return {
-      album,
-      tracks,
-      total: Number(songsResp?.data?.totalNum || tracks.length),
+      const tracks: NormalizedTrackInfo[] = []
+      for (const row of asArray(songsResp?.data?.songList)) {
+        const info = normalizeQqSong(row?.songInfo || row)
+        if (info) {
+          this.cacheTrack(info)
+          tracks.push(info)
+        }
+      }
+
+      const value = {
+        album,
+        tracks,
+        total: Number(songsResp?.data?.totalNum || tracks.length),
+      }
+      if (this.albumDetailCache.size >= MAX_CATALOG_DETAIL_CACHE) {
+        const oldest = this.albumDetailCache.keys().next().value
+        if (oldest) this.albumDetailCache.delete(oldest)
+      }
+      this.albumDetailCache.set(cacheKey, {
+        value,
+        expiresAt: Date.now() + CATALOG_DETAIL_TTL_MS,
+      })
+      return value
+    })()
+
+    this.inflightAlbumDetail.set(cacheKey, fetchPromise)
+    try {
+      return await fetchPromise
+    } finally {
+      if (this.inflightAlbumDetail.get(cacheKey) === fetchPromise) {
+        this.inflightAlbumDetail.delete(cacheKey)
+      }
     }
   }
 

@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { Download, Heart, Music2, Play, Trash2 } from 'lucide-vue-next'
+import { onBeforeUnmount, ref, watch } from 'vue'
+import { Download, Heart, Loader2, MoreHorizontal, Music2, Play, Trash2 } from 'lucide-vue-next'
 
-defineProps<{
+const props = defineProps<{
   title: string
   subtitle?: string
   artworkUrl?: string
@@ -10,20 +10,68 @@ defineProps<{
   favoriteCard?: boolean
   showImport?: boolean
   showDelete?: boolean
+  separatePlayAction?: boolean
+  playLoading?: boolean
+  showMenuButton?: boolean
 }>()
 
 const emit = defineEmits<{
   open: []
+  play: []
   import: []
   delete: []
+  contextmenu: [event: MouseEvent]
+  prefetch: []
 }>()
 
 const imgLoaded = ref(false)
 const imgError = ref(false)
+let prefetchTimer: ReturnType<typeof setTimeout> | null = null
+
+watch(
+  () => props.artworkUrl,
+  () => {
+    imgLoaded.value = false
+    imgError.value = false
+  },
+)
+
+function onPointerEnter() {
+  if (prefetchTimer) clearTimeout(prefetchTimer)
+  prefetchTimer = setTimeout(() => {
+    prefetchTimer = null
+    emit('prefetch')
+  }, 110)
+}
+
+function onPointerLeave() {
+  if (prefetchTimer) {
+    clearTimeout(prefetchTimer)
+    prefetchTimer = null
+  }
+}
+
+onBeforeUnmount(() => {
+  onPointerLeave()
+})
+
+function handlePlayClick() {
+  if (props.separatePlayAction) {
+    emit('play')
+  } else {
+    emit('open')
+  }
+}
 </script>
 
 <template>
-  <article class="am-art-card" @click="emit('open')">
+  <article
+    class="am-art-card"
+    @click="emit('open')"
+    @contextmenu.prevent="(e) => emit('contextmenu', e)"
+    @pointerenter="onPointerEnter"
+    @pointerleave="onPointerLeave"
+  >
     <div class="am-art-frame" :class="{ favorite: favoriteCard }">
       <img
         v-if="artworkUrl && !imgError"
@@ -42,29 +90,48 @@ const imgError = ref(false)
 
       <span v-if="badge" class="am-art-badge">{{ badge }}</span>
 
-      <div v-if="showImport || showDelete" class="am-art-top-actions" @click.stop>
+      <div v-if="showMenuButton || showImport || showDelete" class="am-art-top-actions" @click.stop>
         <button
-          v-if="showImport"
+          v-if="showMenuButton"
           type="button"
           class="am-art-mini-btn"
-          title="同步/导入到澜音本地歌单"
-          @click="emit('import')"
+          title="更多操作"
+          aria-label="更多操作"
+          @click="(e) => emit('contextmenu', e)"
         >
-          <Download :size="13" />
+          <MoreHorizontal :size="14" />
         </button>
-        <button
-          v-if="showDelete"
-          type="button"
-          class="am-art-mini-btn danger"
-          title="删除此自建歌单"
-          @click="emit('delete')"
-        >
-          <Trash2 :size="13" />
-        </button>
+        <template v-else>
+          <button
+            v-if="showImport"
+            type="button"
+            class="am-art-mini-btn"
+            title="同步/导入到澜音本地歌单"
+            @click="emit('import')"
+          >
+            <Download :size="13" />
+          </button>
+          <button
+            v-if="showDelete"
+            type="button"
+            class="am-art-mini-btn danger"
+            title="删除此自建歌单"
+            @click="emit('delete')"
+          >
+            <Trash2 :size="13" />
+          </button>
+        </template>
       </div>
 
-      <button type="button" class="am-art-play" aria-label="打开" @click.stop="emit('open')">
-        <Play :size="16" fill="currentColor" style="margin-left: 1.5px" />
+      <button
+        type="button"
+        class="am-art-play"
+        :aria-label="separatePlayAction ? '播放歌单' : '打开'"
+        :title="separatePlayAction ? '直接播放此歌单' : '打开'"
+        @click.stop="handlePlayClick"
+      >
+        <Loader2 v-if="playLoading" :size="15" class="am-spin" />
+        <Play v-else :size="16" fill="currentColor" style="margin-left: 1.5px" />
       </button>
     </div>
 
@@ -176,7 +243,8 @@ const imgError = ref(false)
     transform 190ms var(--am-spring);
 }
 
-.am-art-card:hover .am-art-top-actions {
+.am-art-card:hover .am-art-top-actions,
+.am-art-card:focus-within .am-art-top-actions {
   opacity: 1;
   transform: translateY(0);
 }
@@ -233,7 +301,8 @@ const imgError = ref(false)
     background-color 160ms ease;
 }
 
-.am-art-card:hover .am-art-play {
+.am-art-card:hover .am-art-play,
+.am-art-card:focus-within .am-art-play {
   opacity: 1;
   transform: scale(1);
 }
@@ -241,6 +310,16 @@ const imgError = ref(false)
 .am-art-play:hover {
   background: var(--am-accent);
   transform: scale(1.07) !important;
+}
+
+.am-spin {
+  animation: amSpin 0.8s linear infinite;
+}
+
+@keyframes amSpin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .am-art-meta {

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { Music, Play } from 'lucide-vue-next'
+import { MoreHorizontal, Music, Play } from 'lucide-vue-next'
 import type { HubSerializedTrack } from '../../types.js'
 
 defineProps<{
@@ -10,8 +10,9 @@ defineProps<{
 
 const emit = defineEmits<{
   play: [track: HubSerializedTrack]
-  openArtist: [artistMid: string]
-  openAlbum: [albumMid: string]
+  openArtist: [artistMid: string, artistName?: string]
+  openAlbum: [albumMid: string, albumTitle?: string, artworkUrl?: string, artistName?: string]
+  contextmenu: [event: MouseEvent, track: HubSerializedTrack]
 }>()
 
 function formatDuration(ms: number): string {
@@ -24,7 +25,11 @@ function formatDuration(ms: number): string {
 </script>
 
 <template>
-  <div class="am-track-row" @click="emit('play', track)">
+  <div
+    class="am-track-row"
+    @click="emit('play', track)"
+    @contextmenu.prevent="(e) => emit('contextmenu', e, track)"
+  >
     <div v-if="showCover !== false" class="am-track-thumb">
       <img v-if="track.artworkUrl" :src="track.artworkUrl" :alt="track.title" loading="lazy" />
       <div v-else class="am-track-thumb-fallback">
@@ -48,7 +53,7 @@ function formatDuration(ms: number): string {
         <span
           v-if="track.artists?.[0]?.mid"
           class="am-link"
-          @click.stop="emit('openArtist', track.artists[0].mid)"
+          @click.stop="emit('openArtist', track.artists[0].mid, track.artists[0].name || track.artist)"
         >
           {{ track.artist }}
         </span>
@@ -59,7 +64,7 @@ function formatDuration(ms: number): string {
           <span
             v-if="track.albumMid"
             class="am-link"
-            @click.stop="emit('openAlbum', track.albumMid)"
+            @click.stop="emit('openAlbum', track.albumMid, track.albumTitle, track.artworkUrl, track.artist)"
           >
             {{ track.albumTitle }}
           </span>
@@ -67,6 +72,16 @@ function formatDuration(ms: number): string {
         </template>
       </div>
     </div>
+
+    <button
+      type="button"
+      class="am-track-more"
+      title="更多操作"
+      aria-label="更多操作"
+      @click.stop="(e) => emit('contextmenu', e, track)"
+    >
+      <MoreHorizontal :size="14.5" />
+    </button>
 
     <span class="am-track-time">{{ formatDuration(track.durationMs) }}</span>
   </div>
@@ -211,6 +226,35 @@ function formatDuration(ms: number): string {
 .am-link:hover {
   color: var(--am-fg);
   text-decoration: underline;
+}
+
+.am-track-more {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 0;
+  background: transparent;
+  color: var(--am-fg-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  opacity: 0;
+  transition:
+    opacity 140ms ease,
+    background-color 140ms ease,
+    color 140ms ease;
+}
+
+.am-track-row:hover .am-track-more,
+.am-track-row:focus-within .am-track-more {
+  opacity: 1;
+}
+
+.am-track-more:hover {
+  background: var(--am-muted-surface);
+  color: var(--am-fg);
 }
 
 .am-track-time {

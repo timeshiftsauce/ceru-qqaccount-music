@@ -258,6 +258,24 @@ export interface HubViewState {
   }
   qqPlaylists: QqPlaylistSummary[]
   localPlaylists: { id: string; name: string; trackCount: number; location: 'local' | 'cloud' }[]
+  pendingExploreTarget?:
+    | {
+        kind: 'artist'
+        mid: string
+        name?: string
+        avatarUrl?: string
+        seq?: number
+      }
+    | {
+        kind: 'album'
+        mid: string
+        title?: string
+        artistName?: string
+        artistMid?: string
+        artworkUrl?: string
+        releaseDate?: string
+        seq?: number
+      }
   busyMessage?: string
   lastSyncSummary?: string
 }

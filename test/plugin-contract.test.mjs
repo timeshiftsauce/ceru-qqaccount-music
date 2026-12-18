@@ -1781,5 +1781,385 @@ test('8. Real-Vault-Credential Scrobble Origin Isolation, ListeningMusicReport, 
   }
 })
 
+test('9. v1.0.2 UX actions: foreground hub.poll, 90s SWR playlist prefetch/detail/host cache sharing, optimistic sub-page fetchers & track.likeQq invalidation', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+
+  let serverFavCount = 1
+  let serverPlaylistCount = 1
+  let serverTodayLT = 15
+  let diss7707261125Calls = 0
+  let dir201Calls = 0
+  let profileDetailCalls = 0
+  let artistDetailBatchCalls = 0
+  let albumDetailBatchCalls = 0
+  let likeWriteCount = 0
+
+  const sessionRecord = {
+    connectionId: 'conn-ux-9',
+    credentialId: 'cred-ux-9',
+    uin: '1009988',
+    encryptUin: 'oK65oK4599',
+    musickey: 'Q_H_L_63uxTestSessionKey',
+    loginType: 2,
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 60,
+    keyExpiresIn: 259200,
+    nickname: 'UX测试用户',
+    vipLevel: 'VIP',
+    cookieOverridden: false,
+    updatedAt: Date.now(),
+  }
+
+  const song1Raw = {
+    id: 97773,
+    mid: '0039MnYb0qxYhV',
+    name: '晴天',
+    title: '晴天',
+    type: 0,
+    interval: 269,
+    singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+    album: { id: 8220, mid: '000MkMni19ClKG', name: '叶惠美' },
+  }
+  const song2Raw = {
+    id: 97774,
+    mid: '004Z8Ihr0JIu5s',
+    name: '七里香',
+    title: '七里香',
+    type: 0,
+    interval: 299,
+    singer: [{ id: 4558, mid: '0025NhlN2yWrP4', name: '周杰伦' }],
+    album: { id: 8221, mid: '003RMaRI1iFoYd', name: '七里香' },
+  }
+
+  const httpHandler = async (req) => {
+    if (!req.url.includes('u.y.qq.com/cgi-bin/music')) return null
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+    const reqKeys = Object.keys(body || {}).filter((k) => k.startsWith('req_'))
+    if (!reqKeys.length) return null
+
+    // Multi-RPC batch call (artist detail / album detail / write)
+    if (reqKeys.length > 1 || body?.req_0?.module === 'music.musicasset.PlaylistDetailWrite') {
+      const responseObj = { code: 0 }
+      const firstMod = body?.req_0?.module
+      if (firstMod === 'music.musichallSinger.SingerInfoInter') artistDetailBatchCalls += 1
+      if (firstMod === 'music.musichallAlbum.AlbumInfoServer') albumDetailBatchCalls += 1
+
+      for (const k of reqKeys) {
+        const sub = body[k]
+        if (sub.module === 'music.musichallSinger.SingerInfoInter' && sub.method === 'GetSingerDetail') {
+          responseObj[k] = {
+            code: 0,
+            data: {
+              singer_list: [
+                {
+                  basic_info: { singer_id: 4558, name: '周杰伦' },
+                  ex_info: { desc: '华语创作歌手' },
+                  pic: { pic: 'https://y.gtimg.cn/music/photo_new/T001R300x300M0000025NhlN2yWrP4.jpg' },
+                },
+              ],
+            },
+          }
+        } else if (sub.module === 'musichall.song_list_server' && sub.method === 'GetSingerSongList') {
+          responseObj[k] = {
+            code: 0,
+            data: { totalNum: 2, songList: [{ songInfo: song1Raw }, { songInfo: song2Raw }] },
+          }
+        } else if (sub.module === 'music.musichallAlbum.AlbumListServer' && sub.method === 'GetAlbumList') {
+          responseObj[k] = {
+            code: 0,
+            data: {
+              total: 1,
+              albumList: [
+                {
+                  albumID: 8220,
+                  albumMID: '000MkMni19ClKG',
+                  albumName: '叶惠美',
+                  singerName: '周杰伦',
+                  singerMID: '0025NhlN2yWrP4',
+                  publishDate: '2003-07-31',
+                },
+              ],
+            },
+          }
+        } else if (sub.module === 'music.musichallAlbum.AlbumInfoServer' && sub.method === 'GetAlbumDetail') {
+          responseObj[k] = {
+            code: 0,
+            data: {
+              basicInfo: {
+                albumID: 8220,
+                albumMid: '000MkMni19ClKG',
+                albumName: '叶惠美',
+                publishDate: '2003-07-31',
+                desc: '经典专辑叶惠美',
+              },
+              singer: { singerList: [{ mid: '0025NhlN2yWrP4', name: '周杰伦' }] },
+            },
+          }
+        } else if (sub.module === 'music.musichallAlbum.AlbumSongList' && sub.method === 'GetAlbumSongList') {
+          responseObj[k] = {
+            code: 0,
+            data: { totalNum: 1, songList: [{ songInfo: song1Raw }] },
+          }
+        } else if (sub.module === 'music.musicasset.PlaylistDetailWrite' && sub.method === 'AddSonglist') {
+          likeWriteCount += 1
+          assert.equal(sub.param?.dirId, 201)
+          responseObj[k] = { code: 0, data: { retCode: 0 } }
+        }
+      }
+      return { status: 200, headers: {}, body: responseObj }
+    }
+
+    const sub = body.req_0
+    const mod = sub?.module
+    const method = sub?.method
+
+    if (mod === 'music.musicasset.PlaylistBaseRead' && method === 'GetPlaylistByUin') {
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          code: 0,
+          req_0: {
+            code: 0,
+            data: {
+              v_playlist: [
+                { dirId: 201, tid: 201, dirName: '我喜欢', songNum: serverFavCount },
+                { dirId: 2, tid: 7707261125, dirName: '测试云歌单', songNum: serverPlaylistCount },
+              ],
+            },
+          },
+        },
+      }
+    }
+    if (mod === 'music.musicasset.PlaylistFavRead' && method === 'CgiGetPlaylistFavInfo') {
+      return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { v_playlist: [] } } } }
+    }
+    if (mod === 'music.srfDissInfo.DissInfo' && method === 'CgiGetDiss') {
+      if (Number(sub?.param?.dirid) === 201 || Number(sub?.param?.disstid) === 201) {
+        dir201Calls += 1
+        return {
+          status: 200,
+          headers: {},
+          body: {
+            code: 0,
+            req_0: {
+              code: 0,
+              data: {
+                dirinfo: { title: '我喜欢', dirid: 201, songnum: serverFavCount },
+                total_song_num: serverFavCount,
+                hasmore: 0,
+                songlist: [song1Raw],
+              },
+            },
+          },
+        }
+      }
+      diss7707261125Calls += 1
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          code: 0,
+          req_0: {
+            code: 0,
+            data: {
+              dirinfo: {
+                title: '测试云歌单',
+                songnum: 2,
+                creator: { nick: 'UX测试用户' },
+                desc: 'SWR cache test playlist',
+              },
+              total_song_num: 2,
+              hasmore: 0,
+              songlist: [song1Raw, song2Raw],
+            },
+          },
+        },
+      }
+    }
+    if (mod === 'music.soundPower.SoundPowerSvr' && method === 'QueryLevelDetailPage') {
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          code: 0,
+          req_0: {
+            code: 0,
+            data: {
+              todayLT: serverTodayLT,
+              medalNum: 3,
+              powerInfo: { level: 4, name: 'S4', value: 2200, nextValue: 3000 },
+            },
+          },
+        },
+      }
+    }
+    if (mod === 'music.individuation.ListenReportSvr' && method === 'GetListenReportHome') {
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          code: 0,
+          req_0: {
+            code: 0,
+            data: { reportDate: '20261218', consecutiveDays: 5, totalDays: 100, listenTime: { durationchart: [] } },
+          },
+        },
+      }
+    }
+    if (mod === 'music.individuation.ListenReportSvr' && method === 'GetOverview') {
+      return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: {} } } }
+    }
+    if (mod === 'music.musichallSong.RecentPlayList' && method === 'GetRecentPlayList') {
+      return { status: 200, headers: {}, body: { code: 0, req_0: { code: 0, data: { songlist: [song1Raw] } } } }
+    }
+    if (mod === 'music.individuation.UserMusicProfileSvr' && method === 'GetUserMusicProfileList') {
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          code: 0,
+          req_0: {
+            code: 0,
+            data: {
+              rows: [
+                {
+                  title: '时段听歌档案',
+                  cards: [
+                    {
+                      cmd: 42,
+                      title: '晨起你的最爱',
+                      subTitle: '早间热播',
+                      idList: [97773],
+                      cover: 'https://example.com/morning.jpg',
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      }
+    }
+    if (mod === 'music.individuation.UserMusicProfileSvr' && method === 'GetUserMusicProfileDetail') {
+      profileDetailCalls += 1
+      return {
+        status: 200,
+        headers: {},
+        body: {
+          code: 0,
+          req_0: {
+            code: 0,
+            data: { title: '晨起你的最爱', subTitle: '早间热播', tracks: [song1Raw] },
+          },
+        },
+      }
+    }
+    return null
+  }
+
+  const harness = await createPluginHarness(
+    code,
+    {},
+    {
+      simulateElectronJsonIpc: true,
+      initialAccountConnection: { connectionId: 'conn-ux-9', expired: false },
+      initialStorage: [['tx.sessions.v1', { list: [sessionRecord] }]],
+      serviceOverrides: {
+        'credentials.get': async (data) =>
+          data?.connectionId === 'conn-ux-9' ? { kind: 'credential', id: 'cred-ux-9' } : null,
+      },
+      httpHandler,
+    },
+  )
+
+  try {
+    // A. `hub.poll({ tab: 'library' })` picks up updated remote playlist track counts
+    const initHub = await harness.core.invokeAction('hub.state', { activeTab: 'library' })
+    assert.equal(initHub.qqPlaylists.find((p) => p.id === '7707261125')?.trackCount, 1)
+    serverPlaylistCount = 2
+    const polledLib = await harness.core.invokeAction('hub.poll', { tab: 'library' })
+    assert.equal(polledLib.qqPlaylists.find((p) => p.id === '7707261125')?.trackCount, 2)
+    assert.equal(harness.viewStates.get('hub')?.qqPlaylists?.find((p) => p.id === '7707261125')?.trackCount, 2)
+
+    // B. `hub.poll({ tab: 'report' })` updates `listeningReport` while preserving `activeProfileDetail`
+    await harness.core.invokeAction('hub.refreshReport', {})
+    await harness.core.invokeAction('hub.loadProfileCard', { cardId: '0:0:42' })
+    serverTodayLT = 75
+    const polledReport = await harness.core.invokeAction('hub.poll', { tab: 'report' })
+    assert.equal(polledReport.listeningReport.todayListenSeconds, 75)
+    assert.equal(polledReport.listeningReport.activeProfileDetail?.cardId, '0:0:42')
+
+    // C. 90s SWR playlist cache shared across `playlist.prefetch` -> `hub.fetchPlaylistTracks` -> `playlists.get` -> `playlist.play`
+    const prefetchRes = await harness.core.invokeAction('playlist.prefetch', { id: '7707261125' })
+    assert.equal(prefetchRes.ok, true)
+    assert.equal(diss7707261125Calls, 1)
+
+    const modalPl = await harness.core.invokeAction('hub.fetchPlaylistTracks', { id: '7707261125' })
+    assert.equal(modalPl.tracks.length, 2)
+    assert.equal(diss7707261125Calls, 1, 'hub.fetchPlaylistTracks must reuse prefetched SWR cache')
+
+    const hostPl = await harness.core.invokeProvider('tx', 'playlists.get', [
+      { pluginId: 'ceru.qq-account', providerId: 'tx', kind: 'playlist', id: '7707261125' },
+    ])
+    assertContentPage(hostPl)
+    assert.equal(hostPl.items.length, 2)
+    assert.equal('hubTracks' in hostPl, false, 'playlists.get must omit internal hubTracks field')
+    assert.equal(diss7707261125Calls, 1, 'host playlists.get must reuse prefetched SWR cache')
+
+    const playPlRes = await harness.core.invokeAction('playlist.play', { id: '7707261125' })
+    assert.equal(playPlRes.ok, true)
+    assert.equal(playPlRes.count, 2)
+    assert.equal(diss7707261125Calls, 1, 'playlist.play must reuse cached playlist first page')
+    assert.equal(harness.getQueue().length, 2)
+
+    // D. `track.likeQq` mutates QQ "我喜欢" and invalidates `'dir:201'` SWR cache
+    await harness.core.invokeAction('hub.fetchPlaylistTracks', { id: 'dir:201', dirId: 201, isFavoriteDir: true })
+    assert.equal(dir201Calls, 1)
+    const likeRes = await harness.core.invokeAction('track.likeQq', {
+      songMid: '0039MnYb0qxYhV',
+      liked: true,
+      songId: 97773,
+    })
+    assert.equal(likeRes.ok, true)
+    assert.equal(likeWriteCount, 1)
+    await harness.core.invokeAction('hub.fetchPlaylistTracks', { id: 'dir:201', dirId: 201, isFavoriteDir: true })
+    assert.equal(dir201Calls, 2, 'track.likeQq must invalidate dir:201 first-page SWR cache')
+
+    // E. Fast non-blocking sub-page fetchers (`fetchArtistDetail`, `fetchAlbumDetail`, `fetchProfileCard`) + caches
+    const art1 = await harness.core.invokeAction('hub.fetchArtistDetail', { singerMid: '0025NhlN2yWrP4', limit: 30 })
+    const art2 = await harness.core.invokeAction('hub.fetchArtistDetail', { singerMid: '0025NhlN2yWrP4', limit: 30 })
+    assert.equal(art1.artist.name, '周杰伦')
+    assert.equal(art2.topTracks.length, 2)
+    assert.equal(artistDetailBatchCalls, 1, 'getArtistDetail must use 300s cache on repeated open')
+
+    const alb1 = await harness.core.invokeAction('hub.fetchAlbumDetail', { albumMid: '000MkMni19ClKG' })
+    const alb2 = await harness.core.invokeAction('hub.fetchAlbumDetail', { albumMid: '000MkMni19ClKG' })
+    assert.equal(alb1.album.title, '叶惠美')
+    assert.equal(alb2.tracks.length, 1)
+    assert.equal(albumDetailBatchCalls, 1, 'getAlbumDetail must use 300s cache on repeated open')
+
+    const beforeProfileCalls = profileDetailCalls
+    const card1 = await harness.core.invokeAction('hub.fetchProfileCard', { cardId: '0:0:42' })
+    const card2 = await harness.core.invokeAction('hub.fetchProfileCard', { cardId: '0:0:42' })
+    assert.equal(card1.title, '晨起你的最爱')
+    assert.equal(card2.tracks.length, 1)
+    assert.equal(profileDetailCalls - beforeProfileCalls, 1, 'hub.fetchProfileCard must use 60s per-UIN cache')
+
+    // F. `hub.open` with `pendingExploreTarget` populates Hub view state for 0ms client push
+    await harness.core.invokeAction('hub.open', {
+      tab: 'explore',
+      pendingExploreTarget: { kind: 'artist', mid: '0025NhlN2yWrP4', name: '周杰伦' },
+    })
+    const openedState = harness.viewStates.get('hub')
+    assert.equal(openedState?.activeTab, 'explore')
+    assert.equal(openedState?.pendingExploreTarget?.kind, 'artist')
+    assert.equal(openedState?.pendingExploreTarget?.mid, '0025NhlN2yWrP4')
+    assert.ok(typeof openedState?.pendingExploreTarget?.seq === 'number' && openedState.pendingExploreTarget.seq > 0)
+  } finally {
+    await harness.dispose()
+  }
+})
+
+
 
 
