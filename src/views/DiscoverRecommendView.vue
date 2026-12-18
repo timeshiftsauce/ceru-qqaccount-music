@@ -434,7 +434,52 @@ function jumpToAlbum(
   })
 }
 
+const viewportRef = ref<HTMLElement | null>(null)
+let savedScrollTop = 0
+let isViewportVisible = true
+let isProgrammaticScroll = false
+let viewportResizeObserver: ResizeObserver | null = null
+
+function setViewportScrollInstant(top: number) {
+  const el = viewportRef.value
+  if (!el) return
+  const target = Math.max(0, top)
+  isProgrammaticScroll = true
+  try {
+    el.scrollTo({ top: target, behavior: 'instant' as ScrollBehavior })
+  } catch {
+    el.scrollTop = target
+  }
+  if (Math.abs(el.scrollTop - target) > 1) {
+    el.scrollTop = target
+  }
+  queueMicrotask(() => {
+    isProgrammaticScroll = false
+  })
+}
+
+function handleViewportScroll() {
+  closeCtxMenu()
+  if (isProgrammaticScroll) return
+  const el = viewportRef.value
+  if (!el || !isViewportVisible || el.clientHeight <= 0) return
+  savedScrollTop = el.scrollTop
+}
+
 onMounted(async () => {
+  if (typeof ResizeObserver !== 'undefined' && viewportRef.value) {
+    viewportResizeObserver = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect
+      const nowVisible = Boolean(rect && rect.width > 0 && rect.height > 0)
+      const wasVisible = isViewportVisible
+      isViewportVisible = nowVisible
+      if (!wasVisible && nowVisible && savedScrollTop > 0) {
+        setViewportScrollInstant(savedScrollTop)
+      }
+    })
+    viewportResizeObserver.observe(viewportRef.value)
+  }
+
   if (!state.value?.loaded) {
     loadingInitial.value = true
   }
@@ -449,6 +494,10 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  if (viewportResizeObserver) {
+    viewportResizeObserver.disconnect()
+    viewportResizeObserver = null
+  }
   if (miniToastTimer) {
     clearTimeout(miniToastTimer)
     miniToastTimer = null
@@ -458,10 +507,11 @@ onBeforeUnmount(() => {
 
 <template>
   <div
+    ref="viewportRef"
     class="am-viewport"
     :class="{ 'am-home-bleed': !isIsolatedFrame }"
     :data-theme="theme"
-    @scroll="closeCtxMenu"
+    @scroll="handleViewportScroll"
   >
     <div class="am-page-inner" :style="isIsolatedFrame ? { paddingInline: '4px' } : undefined">
       <!-- Subtle Editorial Subheader -->

@@ -190,6 +190,7 @@ const updateSettingsAction = useAction<Partial<PluginRuntimeSettings>>('hub.upda
 
 const viewportRef = ref<HTMLElement | null>(null)
 const currentTab = ref<'library' | 'report' | 'explore' | 'settings'>('library')
+const tabTransitionName = ref<'am-fade-slide' | 'am-nav-push' | 'am-nav-pop'>('am-fade-slide')
 const libraryTransitionName = ref<'am-nav-push' | 'am-nav-pop'>('am-nav-push')
 const reportTransitionName = ref<'am-nav-push' | 'am-nav-pop'>('am-nav-push')
 const exploreTransitionName = ref<'am-nav-push' | 'am-nav-pop'>('am-nav-push')
@@ -267,6 +268,9 @@ let lastHandledPendingSeq = 0
 // Scroll Position Stack per Stage
 const scrollPositions = new Map<string, number>()
 const pendingScrollTop = ref(0)
+let isTransitioningStage = false
+let userScrolledDuringEnter = false
+let isProgrammaticScroll = false
 
 // Foreground + Active-Page Silent Poller State
 const isPageVisible = ref(true)
@@ -531,30 +535,59 @@ function getActiveStageScrollKey(tab = currentTab.value): string {
 }
 
 function saveCurrentStageScroll(key = getActiveStageScrollKey()) {
-  if (!viewportRef.value) return
-  scrollPositions.set(key, viewportRef.value.scrollTop)
+  const el = viewportRef.value
+  if (!el || !isPageVisible.value || el.clientHeight <= 0) return
+  scrollPositions.set(key, el.scrollTop)
 }
 
-function applyPendingScroll() {
-  if (viewportRef.value) {
-    viewportRef.value.scrollTop = pendingScrollTop.value
+function setViewportScrollInstant(top: number) {
+  const el = viewportRef.value
+  if (!el) return
+  const target = Math.max(0, top)
+  isProgrammaticScroll = true
+  try {
+    el.scrollTo({ top: target, behavior: 'instant' as ScrollBehavior })
+  } catch {
+    el.scrollTop = target
   }
-}
-
-function confirmPendingScroll() {
-  const target = pendingScrollTop.value
-  const apply = () => {
-    if (viewportRef.value) {
-      viewportRef.value.scrollTop = target
-    }
+  if (Math.abs(el.scrollTop - target) > 1) {
+    el.scrollTop = target
   }
-  apply()
-  void nextTick(() => {
-    apply()
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(apply)
-    }
+  queueMicrotask(() => {
+    isProgrammaticScroll = false
   })
+}
+
+function handleViewportScroll() {
+  closeCtxMenu()
+  if (isProgrammaticScroll) return
+  if (isTransitioningStage) {
+    userScrolledDuringEnter = true
+    return
+  }
+  const el = viewportRef.value
+  if (!el || !isPageVisible.value || el.clientHeight <= 0) return
+  scrollPositions.set(getActiveStageScrollKey(), el.scrollTop)
+}
+
+function onStageBeforeLeave() {
+  isTransitioningStage = true
+}
+
+function onStageEnter() {
+  userScrolledDuringEnter = false
+  setViewportScrollInstant(pendingScrollTop.value)
+}
+
+function onStageAfterEnter() {
+  isTransitioningStage = false
+  if (
+    !userScrolledDuringEnter &&
+    viewportRef.value &&
+    Math.abs(viewportRef.value.scrollTop - pendingScrollTop.value) > 2
+  ) {
+    setViewportScrollInstant(pendingScrollTop.value)
+  }
 }
 
 const filteredQqPlaylists = computed(() => {
@@ -1245,6 +1278,9 @@ function openArtist(
 
   exploreTransitionName.value = opts?.direction === 'pop' ? 'am-nav-pop' : 'am-nav-push'
   bioExpanded.value = false
+  if (currentTab.value !== 'explore') {
+    tabTransitionName.value = 'am-nav-push'
+  }
   currentTab.value = 'explore'
   exploreClientActive.value = true
   previousArtistMidBeforeAlbum.value = ''
@@ -1301,6 +1337,9 @@ function openAlbum(
   exploreTransitionName.value = opts?.direction === 'pop' ? 'am-nav-pop' : 'am-nav-push'
   pendingScrollTop.value = 0
   bioExpanded.value = false
+  if (currentTab.value !== 'explore') {
+    tabTransitionName.value = 'am-nav-push'
+  }
   currentTab.value = 'explore'
   exploreClientActive.value = true
   clientArtistView.value = null
@@ -1342,6 +1381,7 @@ function backFromArtist() {
     clientArtistView.value = null
     clientAlbumView.value = null
     previousArtistMidBeforeAlbum.value = ''
+    tabTransitionName.value = 'am-nav-pop'
     pendingScrollTop.value = origin.scrollTop
     currentTab.value = origin.tab
     return
@@ -1402,6 +1442,7 @@ function handleTabSelect(nextTab: string) {
   }
   saveCurrentStageScroll()
   crossTabOrigin.value = null
+  tabTransitionName.value = 'am-fade-slide'
   currentTab.value = target
   pendingScrollTop.value = scrollPositions.get(getActiveStageScrollKey(target)) ?? 0
   if (target === 'report') {
@@ -1846,6 +1887,7 @@ watch(
     if (nextTab && ['library', 'report', 'explore', 'settings'].includes(nextTab)) {
       saveCurrentStageScroll()
       crossTabOrigin.value = null
+      tabTransitionName.value = 'am-fade-slide'
       currentTab.value = nextTab
       const pending = state.value?.pendingExploreTarget
       if (pending?.seq && pending.seq > lastHandledPendingSeq) {
@@ -1856,7 +1898,7 @@ watch(
         exploreClientActive.value = false
       }
       pendingScrollTop.value = scrollPositions.get(getActiveStageScrollKey(nextTab)) ?? 0
-      void nextTick(() => applyPendingScroll())
+      void nextTick(() => setViewportScrollInstant(pendingScrollTop.value))
       if (nextTab === 'report') {
         void ensureReportLoaded(false)
       }
@@ -1964,7 +2006,15 @@ onMounted(async () => {
   if (typeof ResizeObserver !== 'undefined' && viewportRef.value) {
     viewportResizeObserver = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect
-      isPageVisible.value = Boolean(rect && rect.width > 0 && rect.height > 0)
+      const nowVisible = Boolean(rect && rect.width > 0 && rect.height > 0)
+      const wasVisible = isPageVisible.value
+      isPageVisible.value = nowVisible
+      if (!wasVisible && nowVisible && !isTransitioningStage) {
+        const savedTop = scrollPositions.get(getActiveStageScrollKey()) ?? pendingScrollTop.value
+        if (savedTop > 0) {
+          setViewportScrollInstant(savedTop)
+        }
+      }
     })
     viewportResizeObserver.observe(viewportRef.value)
   }
@@ -2004,7 +2054,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="viewportRef" class="am-viewport" :data-theme="theme" @scroll="closeCtxMenu">
+  <div ref="viewportRef" class="am-viewport" :data-theme="theme" @scroll="handleViewportScroll">
     <!-- Frosted Glass Sticky Header -->
     <header class="am-hub-sticky">
       <div class="am-hub-sticky-inner">
@@ -2090,10 +2140,12 @@ onBeforeUnmount(() => {
       </Transition>
 
       <Transition
-        name="am-fade-slide"
+        :name="tabTransitionName"
         mode="out-in"
-        @before-enter="applyPendingScroll"
-        @after-enter="confirmPendingScroll"
+        @before-leave="onStageBeforeLeave"
+        @enter="onStageEnter"
+        @after-enter="onStageAfterEnter"
+        @enter-cancelled="onStageAfterEnter"
       >
         <!-- ================================================================
              TAB 1: 我的曲库 (Visual Apple Music Playlist Library + Clean Actions)
@@ -2102,8 +2154,10 @@ onBeforeUnmount(() => {
           <Transition
             :name="libraryTransitionName"
             mode="out-in"
-            @before-enter="applyPendingScroll"
-            @after-enter="confirmPendingScroll"
+            @before-leave="onStageBeforeLeave"
+            @enter="onStageEnter"
+            @after-enter="onStageAfterEnter"
+            @enter-cancelled="onStageAfterEnter"
           >
             <!-- LEVEL 2: Instant 0ms Editorial Playlist Detail View (Prefilled Hero + Skeleton) -->
             <div
@@ -2453,8 +2507,10 @@ onBeforeUnmount(() => {
           <Transition
             :name="exploreTransitionName"
             mode="out-in"
-            @before-enter="applyPendingScroll"
-            @after-enter="confirmPendingScroll"
+            @before-leave="onStageBeforeLeave"
+            @enter="onStageEnter"
+            @after-enter="onStageAfterEnter"
+            @enter-cancelled="onStageAfterEnter"
           >
             <!-- LEVEL 3 / 2B: Dedicated Album Detail Secondary Page (0ms Push + Skeleton) -->
             <div
@@ -3004,8 +3060,10 @@ onBeforeUnmount(() => {
           <Transition
             :name="reportTransitionName"
             mode="out-in"
-            @before-enter="applyPendingScroll"
-            @after-enter="confirmPendingScroll"
+            @before-leave="onStageBeforeLeave"
+            @enter="onStageEnter"
+            @after-enter="onStageAfterEnter"
+            @enter-cancelled="onStageAfterEnter"
           >
             <!-- LEVEL 2: Dedicated Profile Archive Detail View (0ms Push + Skeleton) -->
             <div

@@ -139,6 +139,7 @@
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: contain;
+  scroll-behavior: auto;
   color: var(--am-fg);
   scrollbar-width: auto;
   scrollbar-color: auto;
@@ -350,11 +351,16 @@
 }
 
 /* View, Tab & Directional Sub-Page Transitions */
-.am-fade-slide-enter-active,
+.am-fade-slide-enter-active {
+  transition:
+    opacity 180ms var(--am-spring),
+    transform 180ms var(--am-spring);
+}
+
 .am-fade-slide-leave-active {
   transition:
-    opacity 190ms var(--am-spring),
-    transform 190ms var(--am-spring);
+    opacity 105ms ease-out,
+    transform 105ms ease-out;
 }
 
 .am-fade-slide-enter-from {
@@ -368,12 +374,18 @@
 }
 
 .am-nav-push-enter-active,
+.am-nav-pop-enter-active {
+  transition:
+    opacity 195ms var(--am-spring),
+    transform 210ms var(--am-spring);
+  will-change: opacity, transform;
+}
+
 .am-nav-push-leave-active,
-.am-nav-pop-enter-active,
 .am-nav-pop-leave-active {
   transition:
-    opacity 220ms var(--am-spring),
-    transform 240ms var(--am-spring);
+    opacity 110ms ease-out,
+    transform 115ms ease-out;
   will-change: opacity, transform;
 }
 

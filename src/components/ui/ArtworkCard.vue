@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Download, Heart, Loader2, MoreHorizontal, Music2, Play, Trash2 } from 'lucide-vue-next'
 
 const props = defineProps<{
@@ -24,15 +24,24 @@ const emit = defineEmits<{
   prefetch: []
 }>()
 
+const imgRef = ref<HTMLImageElement | null>(null)
 const imgLoaded = ref(false)
 const imgError = ref(false)
 let prefetchTimer: ReturnType<typeof setTimeout> | null = null
+
+function syncCachedImgLoaded() {
+  const el = imgRef.value
+  if (el && el.complete && el.naturalWidth > 0) {
+    imgLoaded.value = true
+  }
+}
 
 watch(
   () => props.artworkUrl,
   () => {
     imgLoaded.value = false
     imgError.value = false
+    void nextTick(syncCachedImgLoaded)
   },
 )
 
@@ -50,6 +59,10 @@ function onPointerLeave() {
     prefetchTimer = null
   }
 }
+
+onMounted(() => {
+  syncCachedImgLoaded()
+})
 
 onBeforeUnmount(() => {
   onPointerLeave()
@@ -75,6 +88,7 @@ function handlePlayClick() {
     <div class="am-art-frame" :class="{ favorite: favoriteCard }">
       <img
         v-if="artworkUrl && !imgError"
+        ref="imgRef"
         :src="artworkUrl"
         :alt="title"
         loading="lazy"
