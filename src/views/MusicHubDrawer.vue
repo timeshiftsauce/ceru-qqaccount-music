@@ -3519,6 +3519,18 @@ onBeforeUnmount(() => {
               />
             </div>
           </div>
+
+          <div class="am-hub-disclaimer">
+            <div class="am-hub-disclaimer-title">免责声明</div>
+            <p class="am-hub-disclaimer-intro">
+              本插件仅用于访问、处理与播放你本人合法获取或拥有合法授权的音频与个人曲库（如本人账号购买、订阅或合法下载的音乐），目的是让这些内容能在你自己的设备上正常聆听与管理。
+            </p>
+            <ul class="am-hub-disclaimer-list">
+              <li>请勿用于绕过付费、批量抓取、传播他人作品或任何侵犯版权的用途。</li>
+              <li>实时流解密或处理的音频与歌词内容仍受原始版权及平台协议约束，不因传输或格式处理而改变。</li>
+              <li>使用者需自行承担合规使用责任；项目作者不对任何违规或滥用行为负责。</li>
+            </ul>
+          </div>
         </section>
       </Transition>
     </div>
@@ -4421,6 +4433,41 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.45;
   color: var(--am-fg-secondary);
+}
+
+.am-hub-disclaimer {
+  max-width: 780px;
+  margin-top: 14px;
+  padding: 14px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--am-border);
+  background: var(--am-muted-surface);
+}
+
+.am-hub-disclaimer-title {
+  font-size: 12.5px;
+  font-weight: 620;
+  color: var(--am-fg-secondary);
+  margin-bottom: 5px;
+}
+
+.am-hub-disclaimer-intro {
+  margin: 0;
+  font-size: 11.8px;
+  line-height: 1.55;
+  color: var(--am-fg-muted);
+}
+
+.am-hub-disclaimer-list {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  font-size: 11.8px;
+  line-height: 1.55;
+  color: var(--am-fg-muted);
+}
+
+.am-hub-disclaimer-list li + li {
+  margin-top: 2px;
 }
 
 /* Push Studio Modal Styles */
