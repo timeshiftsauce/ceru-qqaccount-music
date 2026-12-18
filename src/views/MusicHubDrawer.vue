@@ -51,6 +51,7 @@ import UiContextMenu, {
 import ArtworkCard from '../components/ui/ArtworkCard.vue'
 import TrackRow from '../components/ui/TrackRow.vue'
 import TrackListSkeleton from '../components/ui/TrackListSkeleton.vue'
+import { toCompactTrackRef } from '../utils/plain.js'
 
 interface LibraryPlaylistDetailState {
   id: string
@@ -184,7 +185,12 @@ const pushPlaylistAction = useAction<{
 }>('hub.pushLocalToQq')
 const createQqPlaylistAction = useAction<{ name: string }>('hub.createQqPlaylist')
 const deleteQqPlaylistAction = useAction<{ dirId: number; name: string }>('hub.deleteQqPlaylist')
-const startRadioAction = useAction<{ mode: 'guess' | 'current' }>('radio.start')
+const startRadioAction = useAction<{
+  mode: 'guess' | 'current'
+  seedMid?: string
+  seedSongId?: number
+  seedTitle?: string
+}>('radio.start')
 const stopRadioAction = useAction<{ restore: boolean }>('radio.stop')
 const updateSettingsAction = useAction<Partial<PluginRuntimeSettings>>('hub.updateSettings')
 
@@ -1498,10 +1504,11 @@ function handleSearchSubmit() {
 
 function playTrackFromList(list: HubSerializedTrack[], selected?: HubSerializedTrack) {
   if (!list.length) return
+  const target = selected || list[0]
   void runTask(() =>
     playTracksAction({
-      refs: list.map((t) => t.ref),
-      selectedRef: (selected || list[0]).ref,
+      refs: list.map((t) => toCompactTrackRef(t.ref, t.title, t.artist)),
+      selectedRef: toCompactTrackRef(target.ref, target.title, target.artist),
     }),
   )
 }
@@ -1687,12 +1694,15 @@ function openTrackMenu(e: MouseEvent, track: HubSerializedTrack, list: HubSerial
       play: () => playTrackFromList(list, track),
       radio: () =>
         runTask(async () => {
-          await playTracksAction({
-            refs: list.map((t) => t.ref),
-            selectedRef: track.ref,
-          })
-          await startRadioAction({ mode: 'current' })
-          return { message: `已围绕「${track.title}」开启相似漫游` }
+          const snap = (await startRadioAction({
+            mode: 'current',
+            seedMid: String(track.id || ''),
+            ...(typeof track.songId === 'number' && track.songId > 0
+              ? { seedSongId: track.songId }
+              : {}),
+            seedTitle: String(track.title || ''),
+          })) as { seedTitle?: string } | null
+          return { message: `已围绕「${snap?.seedTitle || track.title}」开启相似漫游` }
         }),
       like: () =>
         runTask(async () => {

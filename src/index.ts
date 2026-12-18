@@ -2070,7 +2070,20 @@ export default definePlugin(async (ctx) => {
 
   registerAction('radio.start', async (input, op) => {
     const mode = input?.mode === 'current' ? 'current' : 'guess'
-    return radioController.start(mode, op) as unknown as JsonValue
+    const seedMid =
+      typeof input?.seedMid === 'string' && input.seedMid.trim() ? input.seedMid.trim() : undefined
+    const rawSongId = Number(input?.seedSongId)
+    const seedSongId =
+      Number.isSafeInteger(rawSongId) && rawSongId > 0 ? rawSongId : undefined
+    const seedTitle =
+      typeof input?.seedTitle === 'string' && input.seedTitle.trim()
+        ? input.seedTitle.trim()
+        : undefined
+    return radioController.start(
+      mode,
+      op,
+      seedMid || seedSongId ? { mid: seedMid, songId: seedSongId, title: seedTitle } : undefined,
+    ) as unknown as JsonValue
   })
 
   registerAction('radio.stop', async (input, op) => {

@@ -60,6 +60,7 @@ export class QqRadioController {
   async start(
     mode: 'guess' | 'current',
     operation: OperationContext,
+    seed?: { mid?: string; songId?: number; title?: string },
   ): Promise<RadioSnapshot> {
     await this.client.ensurePermission(PERMISSION_KEYS.PLAYER_CONTROL, operation, true)
     const canReadPlayer = await this.client
@@ -69,6 +70,15 @@ export class QqRadioController {
     // Snapshot previous queue before entering radio mode (only if not already in radio mode)
     const seeds: number[] = []
     let seedTitle: string | undefined
+    let seedTrackInfo: ReturnType<QqCatalogApi['getCachedTrack']> | null = null
+
+    const explicitMid = seed?.mid?.trim() || ''
+    const explicitSongId =
+      typeof seed?.songId === 'number' && Number.isSafeInteger(seed.songId) && seed.songId > 0
+        ? seed.songId
+        : undefined
+    const explicitTitle = seed?.title?.trim() || undefined
+
     if (canReadPlayer) {
       try {
         const readCall = { permissionKey: PERMISSION_KEYS.PLAYER_READ, operation }
@@ -82,18 +92,43 @@ export class QqRadioController {
             currentTrackRef: playerState?.track?.ref,
           }
         }
-        const curTrack = playerState?.track
-        if (curTrack) {
-          seedTitle = curTrack.title
-          if (curTrack.ref.providerId === PROVIDER_ID) {
-            const detail = await this.auth.withAuthRetry(operation, false, (authCtx) =>
-              this.catalog.getSongDetail(curTrack.ref.id, authCtx, operation),
-            ).catch(() => null)
-            if (detail?.songId) seeds.push(detail.songId)
+        if (mode === 'current' && !explicitMid && !explicitSongId) {
+          const curTrack = playerState?.track
+          if (curTrack) {
+            seedTitle = curTrack.title
+            if (curTrack.ref.providerId === PROVIDER_ID) {
+              const detail = await this.auth.withAuthRetry(operation, false, (authCtx) =>
+                this.catalog.getSongDetail(curTrack.ref.id, authCtx, operation),
+              ).catch(() => null)
+              if (detail?.songId) seeds.push(detail.songId)
+            }
           }
         }
       } catch {
         // Non-fatal
+      }
+    }
+
+    if (mode === 'current' && (explicitMid || explicitSongId)) {
+      seedTitle = explicitTitle
+      if (explicitSongId) seeds.push(explicitSongId)
+      if (explicitMid) {
+        const cached = this.catalog.getCachedTrack(explicitMid)
+        if (cached && (cached.songId > 0 || explicitSongId)) {
+          seedTrackInfo = cached
+        } else {
+          seedTrackInfo = await this.auth
+            .withAuthRetry(operation, false, (authCtx) =>
+              this.catalog.getSongDetail(explicitMid, authCtx, operation),
+            )
+            .catch(() => cached || null)
+        }
+        if (seedTrackInfo?.songId && !seeds.includes(seedTrackInfo.songId)) {
+          seeds.push(seedTrackInfo.songId)
+        }
+        if (!seedTitle && seedTrackInfo?.title) {
+          seedTitle = seedTrackInfo.title
+        }
       }
     }
 
@@ -107,16 +142,22 @@ export class QqRadioController {
       this.recommend.fetchRadioBatch(effectiveMode, this.seedSongIds, 15, authCtx, operation),
     )
 
-    const entities = batch.map((info) => {
-      this.seenMids.add(info.songMid)
-      this.radioTrackMids.add(info.songMid)
-      if (info.songId && this.seedSongIds.length < 5) this.seedSongIds.push(info.songId)
-      return toMusicTrack(this.ctx.plugin.id, info)
-    })
-
-    if (!entities.length) {
+    if (!batch.length) {
       throw new Error('未能获取到私人漫游推荐歌曲，请稍后重试')
     }
+
+    const orderedBatch = seedTrackInfo
+      ? [seedTrackInfo, ...batch.filter((info) => info.songMid !== seedTrackInfo!.songMid)]
+      : batch
+
+    const entities = orderedBatch.map((info) => {
+      this.seenMids.add(info.songMid)
+      this.radioTrackMids.add(info.songMid)
+      if (info.songId && this.seedSongIds.length < 5 && !this.seedSongIds.includes(info.songId)) {
+        this.seedSongIds.push(info.songId)
+      }
+      return toMusicTrack(this.ctx.plugin.id, info)
+    })
 
     const controlCall = { permissionKey: PERMISSION_KEYS.PLAYER_CONTROL, operation }
     await this.ctx.queue.replace(entities, controlCall)

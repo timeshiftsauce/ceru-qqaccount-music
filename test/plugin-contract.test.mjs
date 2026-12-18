@@ -972,6 +972,66 @@ test('5. Deep Host Integration: Component View States, Predicates, AI Tools, Art
     )
     assert.equal(harness.getQueue().length, 1)
     assert.equal(harness.getQueue()[0].ref.id, '0039MnYb0qxYhV')
+
+    // 5E. Explicit Seeded Similar Radio (right-click track in playlist without clobbering previous queue first)
+    const seedTrack = aiArtist.topTracks[0]
+    const seededRadio = await harness.core.invokeAction('radio.start', {
+      mode: 'current',
+      seedMid: seedTrack.songMid,
+      seedSongId: seedTrack.songId,
+      seedTitle: seedTrack.title,
+    })
+    assert.equal(seededRadio.active, true)
+    assert.equal(seededRadio.mode, 'current')
+    assert.equal(seededRadio.seedTitle, seedTrack.title)
+    const seededQueue = harness.getQueue()
+    assert.ok(seededQueue.length >= 5, 'Seeded similar radio should populate queue with seed + recommendations')
+    assert.equal(seededQueue[0].ref.id, seedTrack.songMid, 'Seed track should play immediately at index 0')
+    assert.equal(
+      seededQueue.filter((item) => item.ref.id === seedTrack.songMid).length,
+      1,
+      'Seed track must not be duplicated in radio queue',
+    )
+    const seededStopped = await harness.core.invokeAction('radio.stop', { restoreQueue: true })
+    assert.equal(seededStopped.restored, true)
+    assert.equal(harness.getQueue().length, 1)
+    assert.equal(harness.getQueue()[0].ref.id, '0039MnYb0qxYhV')
+
+    // 5F. Guard against passing raw Vue reactive Proxy refs across IPC structuredClone
+    for (const viewRel of ['../src/views/MusicHubDrawer.vue', '../src/views/DiscoverRecommendView.vue']) {
+      const viewSrc = await readFile(join(__dirname, viewRel), 'utf8')
+      assert.doesNotMatch(
+        viewSrc,
+        /\brefs:\s*list\.map\([^)]*=>\s*[a-zA-Z0-9_]+\.ref\s*\)/,
+        `${viewRel} must strip reactive Proxies with toCompactTrackRef before IPC invoke`,
+      )
+      assert.doesNotMatch(
+        viewSrc,
+        /\b(?:selectedRef|ref):\s*(?:pl|track|\([^)]*\))\.ref\b/,
+        `${viewRel} must not pass raw Proxy ref directly across IPC`,
+      )
+    }
+    const rawProxyRef = new Proxy(
+      {
+        pluginId: 'ceru.qq-account',
+        providerId: 'tx',
+        kind: 'track',
+        id: '0039MnYb0qxYhV',
+        scope: 'provider',
+        data: new Proxy({ title: '晴天', artistName: '周杰伦', qualitySizes: { flac: 100 } }, {}),
+      },
+      {},
+    )
+    assert.throws(() => structuredClone(rawProxyRef), /could not be cloned/i)
+    const plainFromProxy = JSON.parse(JSON.stringify(rawProxyRef))
+    assert.deepEqual(structuredClone(plainFromProxy), {
+      pluginId: 'ceru.qq-account',
+      providerId: 'tx',
+      kind: 'track',
+      id: '0039MnYb0qxYhV',
+      scope: 'provider',
+      data: { title: '晴天', artistName: '周杰伦', qualitySizes: { flac: 100 } },
+    })
   } finally {
     await harness.dispose()
   }

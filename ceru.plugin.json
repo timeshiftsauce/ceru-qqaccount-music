@@ -3,7 +3,7 @@
     "manifestVersion": 3,
     "id": "ceru.qq-account",
     "name": "QQ音乐",
-    "version": "1.0.4",
+    "version": "1.0.5",
     "author": "CeruMusic",
     "license": "MIT",
     "description": "澜音 v3 QQ音乐全功能插件（音源 ID: tx）：支持 QQ/微信扫码与 Cookie 登录自动续期、Apple Music 风格「现在就听」推荐与私人漫游电台、6 大维度 64+ 歌单分类广场、巅峰榜排行榜、搜索与分类联想、8 档音质与 QMCv2 臻品母带实时流解密、QRC 逐字歌词/译文/罗马音、热门/最新评论、红心与歌单双向同步、歌手/专辑中心及小酱 AI 扩展工具。",

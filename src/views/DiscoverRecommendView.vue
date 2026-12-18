@@ -32,6 +32,7 @@ import UiContextMenu, {
 } from '../components/ui/UiContextMenu.vue'
 import ArtworkCard from '../components/ui/ArtworkCard.vue'
 import TrackRow from '../components/ui/TrackRow.vue'
+import { toCompactTrackRef, toPlainJson } from '../utils/plain.js'
 
 const theme = useView().theme
 const isIsolatedFrame = typeof window !== 'undefined' && window.self !== window.top
@@ -66,7 +67,12 @@ const likeQqTrackAction = useAction<
   { songMid: string; liked?: boolean; songId?: number; songType?: number },
   { ok: boolean; liked: boolean; message: string }
 >('track.likeQq')
-const startRadioAction = useAction<{ mode: 'guess' | 'current' }>('radio.start')
+const startRadioAction = useAction<{
+  mode: 'guess' | 'current'
+  seedMid?: string
+  seedSongId?: number
+  seedTitle?: string
+}>('radio.start')
 const stopRadioAction = useAction<{ restore: boolean }>('radio.stop')
 const openHubAction = useAction<{
   tab?: string
@@ -178,9 +184,10 @@ async function handleRefreshRadar() {
 
 function playTrackList(list: HubSerializedTrack[], selected?: HubSerializedTrack) {
   if (!list.length) return
+  const target = selected || list[0]
   void playAction({
-    refs: list.map((t) => t.ref),
-    ref: (selected || list[0]).ref,
+    refs: list.map((t) => toCompactTrackRef(t.ref, t.title, t.artist)),
+    ref: toCompactTrackRef(target.ref, target.title, target.artist),
   })
 }
 
@@ -210,7 +217,7 @@ async function stopAndRestoreRadio() {
 
 function openPlaylist(pl: DiscoverSerializedPlaylist) {
   void openPlaylistAction({
-    ref: pl.ref,
+    ref: toPlainJson(pl.ref),
     title: pl.title,
     cover: pl.artworkUrl,
     author: pl.author,
@@ -220,7 +227,7 @@ function openPlaylist(pl: DiscoverSerializedPlaylist) {
 }
 
 function importPlaylist(pl: DiscoverSerializedPlaylist) {
-  void importPlaylistCardAction({ ref: pl.ref })
+  void importPlaylistCardAction({ ref: toPlainJson(pl.ref) })
 }
 
 const playingPlaylistId = ref<string | null>(null)
@@ -274,14 +281,14 @@ async function copyTextSafe(text: string, label: string) {
 }
 
 function handlePrefetchPlaylist(pl: DiscoverSerializedPlaylist) {
-  void prefetchPlaylistAction({ ref: pl.ref, id: pl.id }).catch(() => undefined)
+  void prefetchPlaylistAction({ ref: toPlainJson(pl.ref), id: pl.id }).catch(() => undefined)
 }
 
 async function handleDirectPlayPlaylist(pl: DiscoverSerializedPlaylist) {
   if (playingPlaylistId.value) return
   playingPlaylistId.value = pl.id
   try {
-    const res = (await playPlaylistAction({ ref: pl.ref, id: pl.id })) as {
+    const res = (await playPlaylistAction({ ref: toPlainJson(pl.ref), id: pl.id })) as {
       ok?: boolean
       count?: number
     } | null
@@ -364,17 +371,24 @@ function openTrackMenu(e: MouseEvent, track: HubSerializedTrack, list: HubSerial
     handlers: {
       play: async () => {
         await playAction({
-          refs: list.map((item) => item.ref),
-          ref: track.ref,
+          refs: list.map((item) => toCompactTrackRef(item.ref, item.title, item.artist)),
+          ref: toCompactTrackRef(track.ref, track.title, track.artist),
         })
       },
       radio: async () => {
-        await playAction({
-          refs: list.map((item) => item.ref),
-          ref: track.ref,
-        })
-        await startRadioAction({ mode: 'current' })
-        showMiniToast(`已围绕「${track.title}」开启相似漫游`)
+        try {
+          const snap = (await startRadioAction({
+            mode: 'current',
+            seedMid: String(track.id || ''),
+            ...(typeof track.songId === 'number' && track.songId > 0
+              ? { seedSongId: track.songId }
+              : {}),
+            seedTitle: String(track.title || ''),
+          })) as { seedTitle?: string } | null
+          showMiniToast(`已围绕「${snap?.seedTitle || track.title}」开启相似漫游`)
+        } catch (err) {
+          showMiniToast(err instanceof Error ? err.message : '开启相似漫游失败')
+        }
       },
       like: async () => {
         try {
