@@ -25,9 +25,10 @@ import {
   parseUserCookieInput,
   QqAuthManager,
   type ActiveQrChallenge,
+  type AuthExpiryNotice,
 } from './api/auth.js'
 import { QqCatalogApi } from './api/catalog.js'
-import { QqMusicClient } from './api/client.js'
+import { QqApiError, QqMusicClient } from './api/client.js'
 import { QqLibraryApi } from './api/library.js'
 import { QqListeningService } from './api/listening.js'
 import {
@@ -57,6 +58,7 @@ import type {
   QqListeningProfileCard,
   QqListeningReportState,
   QqPlaylistSummary,
+  QqSessionRecord,
   SettingsViewState,
 } from './types.js'
 
@@ -87,7 +89,11 @@ export default definePlugin(async (ctx) => {
     libraryApi,
   )
 
-  await authManager.ensureLoaded()
+  await Promise.all([client.ensureLoaded(), authManager.ensureLoaded()])
+  ctx.log?.info?.('[plugin] QQ音乐插件已初始化', {
+    pluginId: ctx.plugin.id,
+    version: ctx.plugin.version,
+  })
 
   // ==================== Runtime Settings Management ====================
 
@@ -118,6 +124,15 @@ export default definePlugin(async (ctx) => {
 
   let activeQrChallenge: ActiveQrChallenge | null = null
   let pendingCookieCredential: string | null = null
+  let pendingCookieSession: QqSessionRecord | null = null
+  let hostLoginActive = false
+  let standaloneReloginOpen = false
+  let standaloneReloginPending: AuthExpiryNotice | null = null
+  let standalonePollTimer: ReturnType<typeof setInterval> | null = null
+  let standalonePollBusy = false
+  let lastExpiryToastAt = 0
+  let lastExpiryModalOpenAt = 0
+  let lastBackgroundMaintenanceAt = 0
   let loginCustomState: LoginModalCustomState = {
     channel: 'qq',
     qrImage: '',
@@ -356,6 +371,7 @@ export default definePlugin(async (ctx) => {
     const bundle = await authManager.withAuthRetry(op, false, (auth) =>
       recommendService.getDiscoverBundle(auth, op, forceRefresh),
     )
+    const expiredSession = bundle.signedIn ? null : await authManager.getExpiredActiveSession()
     const playlists: DiscoverSerializedPlaylist[] = bundle.recommendedPlaylists.map((pl) => ({
       id: pl.ref.id,
       title: pl.title,
@@ -371,6 +387,10 @@ export default definePlugin(async (ctx) => {
       loaded: true,
       signedIn: bundle.signedIn,
       ...(bundle.nickname ? { nickname: bundle.nickname } : {}),
+      authExpired: Boolean(expiredSession),
+      ...(expiredSession?.nickname
+        ? { authExpiredAccountName: expiredSession.nickname }
+        : { authExpiredAccountName: undefined }),
       radio: radioController.snapshot(),
       radarTitle: bundle.radarTitle || '听歌雷达',
       dailyTracks: bundle.dailyTracks.map(musicTrackToHubTrack),
@@ -432,6 +452,7 @@ export default definePlugin(async (ctx) => {
     }))
 
     const signedIn = !!authCtx.session?.musickey
+    const expiredSession = signedIn ? null : await authManager.getExpiredActiveSession()
     let currentPlaying: HubViewState['currentPlaying'] | undefined
     const permStatus = (await ctx.permissions.query({ key: PERMISSION_KEYS.PLAYER_READ })).status
     const canReadPlayer =
@@ -479,20 +500,34 @@ export default definePlugin(async (ctx) => {
       .listCeruPlaylists(op, { interactive: Boolean(options?.ensureLibraryRead) })
       .catch(() => [])
 
-    const vipLevel = authCtx.session?.vipLevel || 'FREE'
+    // Re-read auth context after playlist/report RPCs in case `withAuthRetry` renewed the session or marked it `authExpired`!
+    const finalAuthCtx = await authManager.getAuthContext(op, { required: false }).catch(() => ({
+      session: null,
+      credential: null,
+    }))
+    const finalSignedIn = !!finalAuthCtx.session?.musickey
+    const finalExpiredSession = finalSignedIn ? null : await authManager.getExpiredActiveSession()
+    if (!finalSignedIn) {
+      cachedUserPlaylists = []
+      cachedListeningReport = undefined
+    }
+
+    const vipLevel = finalAuthCtx.session?.vipLevel || 'FREE'
     const vipLabel =
       vipLevel === 'SVIP' ? '超级会员 SVIP' : vipLevel === 'VIP' ? '绿钻豪华版' : '普通用户'
 
     hubState = {
       ...hubState,
       ...patch,
-      signedIn,
+      signedIn: finalSignedIn,
+      authExpired: Boolean(finalExpiredSession),
+      authExpiredAccountName: finalExpiredSession?.nickname || undefined,
       account:
-        signedIn && authCtx.session
+        finalSignedIn && finalAuthCtx.session
           ? {
-              uin: authCtx.session.uin,
-              nickname: authCtx.session.nickname || authCtx.session.uin,
-              avatarUrl: authCtx.session.avatarUrl || '',
+              uin: finalAuthCtx.session.uin,
+              nickname: finalAuthCtx.session.nickname || finalAuthCtx.session.uin,
+              avatarUrl: finalAuthCtx.session.avatarUrl || '',
               vipLevel,
               vipLabel,
             }
@@ -546,11 +581,38 @@ export default definePlugin(async (ctx) => {
         },
         async resolve(resource, quality, op) {
           if (runtimeSettings.syncListeningHistory) {
-            void client.ensurePermission(PERMISSION_KEYS.PLAYER_READ, op, true).catch(() => false)
+            void client
+              .ensurePermission(PERMISSION_KEYS.PLAYER_READ, op, {
+                notifyOnDenied: false,
+                silentToast: true,
+              })
+              .catch(() => false)
           }
-          return authManager.withAuthRetry(op, false, (auth) =>
-            playbackService.resolveTrack(resource, quality, runtimeSettings, auth, op),
-          )
+          try {
+            return await authManager.withAuthRetry(op, false, (auth) =>
+              playbackService.resolveTrack(resource, quality, runtimeSettings, auth, op),
+            )
+          } catch (error) {
+            if (error instanceof QqApiError) {
+              return ctx.playback.failure({
+                code:
+                  error.code === 'AUTH_REQUIRED' || error.code === 'AUTH_EXPIRED'
+                    ? 'AUTH_REQUIRED'
+                    : error.code === 'PERMISSION_DENIED'
+                      ? 'PERMISSION_DENIED'
+                      : error.code === 'NOT_FOUND'
+                        ? 'NOT_FOUND'
+                        : 'NETWORK_ERROR',
+                message: error.message,
+                recovery: { mode: 'default' },
+              })
+            }
+            return ctx.playback.failure({
+              code: 'INTERNAL',
+              message: error instanceof Error ? error.message : '解析 QQ音乐播放地址失败',
+              recovery: { mode: 'default' },
+            })
+          }
         },
         async lyrics(resource, op) {
           return authManager.withAuthRetry(op, false, (auth) =>
@@ -704,11 +766,40 @@ export default definePlugin(async (ctx) => {
 
   // ==================== 3. Register Account (`id: "tx"`, QQ/WX QR + Cookie + Auto-Refresh) ====================
 
-  async function initChallengeForChannel(channel: 'qq' | 'wx', op: OperationContext) {
+  function stopStandaloneReloginPolling() {
+    if (standalonePollTimer) {
+      clearInterval(standalonePollTimer)
+      standalonePollTimer = null
+    }
+    standalonePollBusy = false
+  }
+
+  async function initChallengeForChannel(
+    channel: 'qq' | 'wx',
+    op: OperationContext,
+    reason?: string,
+  ) {
+    const credPerm = await ctx.permissions.query({ key: PERMISSION_KEYS.CREDENTIAL })
+    if (credPerm.status === 'denied') {
+      const msg = client.notifyPermissionMissing(
+        PERMISSION_KEYS.CREDENTIAL,
+        '登录并保存 QQ音乐账号凭据',
+        { force: true },
+      )
+      await publishLoginModalState({
+        channel,
+        status: 'error',
+        message: msg,
+        ...(reason !== undefined ? { reason } : {}),
+      })
+      throw new QqApiError('PERMISSION_DENIED', msg)
+    }
+
     await publishLoginModalState({
       channel,
       status: 'loading',
       message: channel === 'qq' ? '正在获取 QQ 官方登录二维码…' : '正在获取微信官方登录二维码…',
+      ...(reason !== undefined ? { reason } : {}),
     })
     try {
       const challenge =
@@ -722,6 +813,7 @@ export default definePlugin(async (ctx) => {
         status: 'waiting',
         message: '',
         expiresAt: challenge.expiresAt,
+        ...(reason !== undefined ? { reason } : {}),
       })
       return challenge
     } catch (error) {
@@ -729,16 +821,254 @@ export default definePlugin(async (ctx) => {
         channel,
         status: 'error',
         message: error instanceof Error ? error.message : '获取二维码失败，请刷新重试',
+        ...(reason !== undefined ? { reason } : {}),
       })
       throw error
     }
   }
 
+  async function completeStandaloneRelogin(session: QqSessionRecord, op: OperationContext) {
+    stopStandaloneReloginPolling()
+    const { session: adopted } = await authManager.adoptStandaloneReloginSession(session, op)
+    standaloneReloginPending = null
+    standaloneReloginOpen = false
+    pendingCookieCredential = null
+    pendingCookieSession = null
+    activeQrChallenge = null
+    await publishLoginModalState({
+      status: 'confirmed',
+      message: '重新登录成功，已恢复 QQ音乐账号会话',
+      reason: '',
+    })
+    await ctx.ui.closeView('login').catch(() => {})
+    void ctx.ui
+      .toast({
+        level: 'success',
+        message: `已恢复 QQ音乐登录：${adopted.nickname || adopted.uin}`,
+      })
+      .catch(() => {})
+
+    recommendService.invalidate()
+    playlistApi.invalidatePlaylistCache()
+    profileCardDetailCache.clear()
+    cachedUserPlaylists = []
+    lastPlaylistsSyncAt = 0
+    cachedListeningReport = undefined
+    lastReportSyncAt = 0
+    void ctx.entries.invalidate().catch(() => {})
+    void refreshHubState(systemOperation(), {}, { forcePlaylists: true }).catch(() => {})
+    void refreshRecommendState(systemOperation(), true).catch(() => {})
+    void publishSettingsViewState(systemOperation()).catch(() => {})
+  }
+
+  async function openStandaloneReloginModal(
+    notice: AuthExpiryNotice,
+    options?: { manual?: boolean },
+  ): Promise<boolean> {
+    if (hostLoginActive) return false
+    const now = Date.now()
+    if (!options?.manual && (standaloneReloginOpen || now - lastExpiryModalOpenAt < 20_000)) {
+      return standaloneReloginOpen
+    }
+    lastExpiryModalOpenAt = now
+    standaloneReloginPending = notice
+    pendingCookieCredential = null
+    pendingCookieSession = null
+
+    const who = notice.nickname || notice.uin ? `账号「${notice.nickname || notice.uin}」` : '当前 QQ音乐账号'
+    const reasonText = `${who}登录已过期且自动续期失败，请重新扫码或粘贴 Cookie 登录`
+
+    await initChallengeForChannel('qq', systemOperation(), reasonText).catch(() => null)
+
+    try {
+      if (typeof ctx.ui.openView !== 'function') {
+        throw new Error('openView unavailable')
+      }
+      await ctx.ui.openView('login')
+      standaloneReloginOpen = true
+      ctx.log?.info?.('[auth] 已自动弹出 QQ音乐重新登录窗口', {
+        connectionId: notice.connectionId || '',
+        uin: notice.uin || '',
+        manual: Boolean(options?.manual),
+      })
+    } catch (err) {
+      standaloneReloginOpen = false
+      ctx.log?.warn?.('[auth] 打开独立重新登录弹窗失败，回退通知宿主账号过期状态', {
+        message: err instanceof Error ? err.message : String(err),
+      })
+      if (notice.connectionId && notice.credential) {
+        await ctx.accounts
+          .reportExpired(ACCOUNT_ID, notice.connectionId, notice.credential)
+          .catch(() => false)
+      }
+      return false
+    }
+
+    stopStandaloneReloginPolling()
+    standalonePollTimer = setInterval(() => {
+      if (!standaloneReloginOpen || hostLoginActive || standalonePollBusy) return
+      standalonePollBusy = true
+      const pollOp = systemOperation()
+      void (async () => {
+        if (pendingCookieSession) {
+          const verified = pendingCookieSession
+          pendingCookieSession = null
+          pendingCookieCredential = null
+          await completeStandaloneRelogin(verified, pollOp)
+          return
+        }
+        if (loginCustomState.channel === 'cookie' || !activeQrChallenge) return
+        if (Date.now() > activeQrChallenge.expiresAt) {
+          await publishLoginModalState({
+            status: 'expired',
+            message: '二维码已过期，请点击「刷新二维码」',
+          })
+          return
+        }
+        const res =
+          activeQrChallenge.channel === 'qq'
+            ? await authManager.pollQqQrChallenge(activeQrChallenge, pollOp)
+            : await authManager.pollWxQrChallenge(activeQrChallenge, pollOp)
+
+        if (res.status === 'expired') {
+          await publishLoginModalState({
+            status: 'expired',
+            message: '二维码已过期，请点击「刷新二维码」',
+          })
+        } else if (res.status === 'scanned') {
+          await publishLoginModalState({
+            status: 'scanned',
+            message: '已扫码，请在手机上确认登录',
+          })
+        } else if (res.status === 'done') {
+          await completeStandaloneRelogin(res.session, pollOp)
+        }
+      })()
+        .catch((err) => {
+          ctx.log?.warn?.('[auth] 独立重新登录轮询异常', {
+            message: err instanceof Error ? err.message : String(err),
+          })
+        })
+        .finally(() => {
+          standalonePollBusy = false
+        })
+    }, 1600)
+    ;(standalonePollTimer as any).unref?.()
+    return true
+  }
+
+  if (ctx.ui?.views && typeof ctx.ui.views.on === 'function') {
+    ctx.effects.add(
+      ctx.ui.views.on('mounted', ({ viewId }) => {
+        if (
+          (viewId === 'hub' || viewId === 'recommend') &&
+          Date.now() - lastBackgroundMaintenanceAt >= 10 * 60_000
+        ) {
+          lastBackgroundMaintenanceAt = Date.now()
+          void authManager.runBackgroundMaintenance(systemOperation(), 'focus').catch(() => {})
+        }
+      }),
+    )
+    ctx.effects.add(
+      ctx.ui.views.on('unmounted', ({ viewId }) => {
+        if (viewId === 'login' && standaloneReloginOpen) {
+          standaloneReloginOpen = false
+          stopStandaloneReloginPolling()
+          ctx.log?.info?.('[auth] 用户关闭了独立重新登录窗口，保留待重新登录提醒入口')
+        }
+      }),
+    )
+  }
+
+  authManager.setAuthLifecycleHooks({
+    async onSessionRefreshed(refreshed) {
+      ctx.log?.info?.('[auth] 会话自动续期完成，正在同步插件视图缓存', {
+        uin: refreshed.uin,
+        connectionId: refreshed.connectionId || '',
+      })
+      recommendService.invalidate()
+      playlistApi.invalidatePlaylistCache()
+      void refreshHubState(
+        systemOperation(),
+        { authExpired: false, authExpiredAccountName: undefined },
+        { silent: true },
+      ).catch(() => {})
+      void refreshRecommendState(systemOperation(), false).catch(() => {})
+      void publishSettingsViewState(systemOperation()).catch(() => {})
+    },
+    async onAuthExpired(notice) {
+      recommendService.invalidate()
+      playlistApi.invalidatePlaylistCache()
+      profileCardDetailCache.clear()
+      cachedUserPlaylists = []
+      lastPlaylistsSyncAt = 0
+      cachedListeningReport = undefined
+      lastReportSyncAt = 0
+      void radioController.stop(false).catch(() => {})
+      void ctx.entries.invalidate().catch(() => {})
+
+      const expiredName = notice.nickname || notice.uin || undefined
+      hubState = {
+        ...hubState,
+        signedIn: false,
+        authExpired: true,
+        authExpiredAccountName: expiredName,
+        account: undefined,
+        qqPlaylists: [],
+        listeningReport: undefined,
+      }
+      discoverState = {
+        ...discoverState,
+        signedIn: false,
+        nickname: undefined,
+        authExpired: true,
+        authExpiredAccountName: expiredName,
+        dailyTracks: [],
+      }
+      await Promise.all([
+        ctx.ui.views.setState('hub', hubState as unknown as JsonObject).catch(() => {}),
+        ctx.ui.views.setState('recommend', discoverState as unknown as JsonObject).catch(() => {}),
+        publishSettingsViewState(systemOperation()).catch(() => {}),
+      ])
+
+      const now = Date.now()
+      if (now - lastExpiryToastAt >= 15_000) {
+        lastExpiryToastAt = now
+        const label = expiredName ? `「${expiredName}」` : ''
+        void ctx.ui
+          .toast({
+            level: 'warning',
+            message: `QQ音乐账号${label}登录已过期且自动续期失败，请重新登录`,
+          })
+          .catch(() => {})
+      }
+
+      await openStandaloneReloginModal(notice)
+    },
+  })
+
   ctx.effects.add(
     ctx.accounts.register(ACCOUNT_ID, {
       async login(request, op) {
+        stopStandaloneReloginPolling()
+        standaloneReloginOpen = false
+        standaloneReloginPending = null
         pendingCookieCredential = null
+        pendingCookieSession = null
         activeQrChallenge = null
+        await publishLoginModalState({ reason: '' })
+
+        const credGrant = await ctx.permissions.query({ key: PERMISSION_KEYS.CREDENTIAL })
+        if (credGrant.status === 'denied') {
+          const msg = client.notifyPermissionMissing(
+            PERMISSION_KEYS.CREDENTIAL,
+            '登录并保存 QQ音乐账号凭据',
+            { force: true },
+          )
+          if (request.method === 'form') {
+            throw new QqApiError('PERMISSION_DENIED', msg)
+          }
+        }
 
         if (request.method === 'form') {
           const submitted = await request.auth.form({
@@ -751,8 +1081,15 @@ export default definePlugin(async (ctx) => {
             ],
           })
           if (!submitted) return null
+          await client.ensurePermission(PERMISSION_KEYS.CREDENTIAL, op, {
+            notifyOnDenied: true,
+            contextLabel: '使用 Cookie 登录 QQ音乐',
+            forceToast: true,
+          })
           const parsed = parseUserCookieInput(submitted.cookie)
-          const verified = await authManager.enrichProfileAndVip(parsed, null, op)
+          const verified = await authManager.enrichProfileAndVip(parsed, null, op, {
+            preLoginVerify: true,
+          })
           const cookieString = authManager.stageLoginSession(verified)
           return {
             credential: cookieString,
@@ -763,82 +1100,49 @@ export default definePlugin(async (ctx) => {
           }
         }
 
+        hostLoginActive = true
+        op.signal.addEventListener(
+          'abort',
+          () => {
+            hostLoginActive = false
+          },
+          { once: true },
+        )
+
         // Default `qrcode` modal with `view: 'login'` (supports QQ QR, WeChat QR, and Cookie tabs!)
         let initialPng = createFallbackPngDataUrl()
         try {
-          const qqChallenge = await initChallengeForChannel('qq', op)
+          const qqChallenge = await initChallengeForChannel('qq', op, '')
           initialPng = qqChallenge.qrImage
         } catch {
           // Keep fallback PNG so custom LoginModal.vue still mounts allowing retry / WeChat / Cookie tab
         }
 
-        return request.auth.qrcode({
-          image: initialPng,
-          view: 'login',
-          expiresInMs: 300_000,
-          async poll(pollOp) {
-            pollOp.signal.throwIfAborted()
+        try {
+          return await request.auth.qrcode({
+            image: initialPng,
+            view: 'login',
+            expiresInMs: 300_000,
+            async poll(pollOp) {
+              pollOp.signal.throwIfAborted()
 
-            // Completed via Cookie tab inside `LoginModal.vue`
-            if (pendingCookieCredential) {
-              const cred = pendingCookieCredential
-              pendingCookieCredential = null
-              await publishLoginModalState({
-                status: 'confirmed',
-                message: 'Cookie 验证通过，正在完成登录…',
-              })
-              return {
-                status: 'done',
-                credential: cred,
-                binding: {
-                  origin: 'https://u.y.qq.com',
-                  sendAs: 'cookie',
-                },
-              }
-            }
-
-            if (loginCustomState.channel === 'cookie' || !activeQrChallenge) {
-              return { status: 'waiting' }
-            }
-
-            if (Date.now() > activeQrChallenge.expiresAt) {
-              await publishLoginModalState({
-                status: 'expired',
-                message: '二维码已过期，请点击「刷新二维码」',
-              })
-              return { status: 'waiting' }
-            }
-
-            try {
-              const res =
-                activeQrChallenge.channel === 'qq'
-                  ? await authManager.pollQqQrChallenge(activeQrChallenge, pollOp)
-                  : await authManager.pollWxQrChallenge(activeQrChallenge, pollOp)
-
-              if (res.status === 'expired') {
-                await publishLoginModalState({
-                  status: 'expired',
-                  message: '二维码已过期，请点击「刷新二维码」',
+              // Completed via Cookie tab inside `LoginModal.vue`
+              if (pendingCookieCredential) {
+                await client.ensurePermission(PERMISSION_KEYS.CREDENTIAL, pollOp, {
+                  notifyOnDenied: true,
+                  contextLabel: '保存 QQ音乐登录凭据',
+                  forceToast: true,
                 })
-                return { status: 'waiting' }
-              }
-
-              if (res.status === 'scanned') {
-                await publishLoginModalState({
-                  status: 'scanned',
-                  message: '已扫码，请在手机上确认登录',
-                })
-                return { status: 'scanned' }
-              }
-
-              if (res.status === 'done') {
+                const cred = pendingCookieCredential
+                pendingCookieCredential = null
+                pendingCookieSession = null
                 await publishLoginModalState({
                   status: 'confirmed',
-                  message: '登录成功，正在同步账号资料…',
+                  message: 'Cookie 验证通过，正在完成登录…',
                 })
                 return {
                   status: 'done',
-                  credential: res.cookieString,
+                  credential: cred,
                   binding: {
                     origin: 'https://u.y.qq.com',
                     sendAs: 'cookie',
@@ -846,16 +1150,79 @@ export default definePlugin(async (ctx) => {
                 }
               }
 
-              return { status: 'waiting' }
-            } catch (error) {
-              pollOp.signal.throwIfAborted()
-              ctx.log.warn('轮询 QQ/微信登录状态失败', {
-                message: error instanceof Error ? error.message : String(error),
-              })
-              return { status: 'waiting' }
-            }
-          },
-        })
+              if (loginCustomState.channel === 'cookie' || !activeQrChallenge) {
+                return { status: 'waiting' }
+              }
+
+              if (Date.now() > activeQrChallenge.expiresAt) {
+                await publishLoginModalState({
+                  status: 'expired',
+                  message: '二维码已过期，请点击「刷新二维码」',
+                })
+                return { status: 'waiting' }
+              }
+
+              try {
+                const res =
+                  activeQrChallenge.channel === 'qq'
+                    ? await authManager.pollQqQrChallenge(activeQrChallenge, pollOp)
+                    : await authManager.pollWxQrChallenge(activeQrChallenge, pollOp)
+
+                if (res.status === 'expired') {
+                  await publishLoginModalState({
+                    status: 'expired',
+                    message: '二维码已过期，请点击「刷新二维码」',
+                  })
+                  return { status: 'waiting' }
+                }
+
+                if (res.status === 'scanned') {
+                  await publishLoginModalState({
+                    status: 'scanned',
+                    message: '已扫码，请在手机上确认登录',
+                  })
+                  return { status: 'scanned' }
+                }
+
+                if (res.status === 'done') {
+                  await client.ensurePermission(PERMISSION_KEYS.CREDENTIAL, pollOp, {
+                    notifyOnDenied: true,
+                    contextLabel: '完成 QQ音乐扫码登录',
+                    forceToast: true,
+                  })
+                  await publishLoginModalState({
+                    status: 'confirmed',
+                    message: '登录成功，正在同步账号资料…',
+                  })
+                  return {
+                    status: 'done',
+                    credential: res.cookieString,
+                    binding: {
+                      origin: 'https://u.y.qq.com',
+                      sendAs: 'cookie',
+                    },
+                  }
+                }
+
+                return { status: 'waiting' }
+              } catch (error) {
+                pollOp.signal.throwIfAborted()
+                const msg = error instanceof Error ? error.message : String(error)
+                ctx.log.warn('[auth] 轮询 QQ/微信登录状态失败', { message: msg })
+                if (error instanceof QqApiError && error.code === 'PERMISSION_DENIED') {
+                  activeQrChallenge = null
+                  await publishLoginModalState({
+                    status: 'error',
+                    message: msg,
+                  })
+                }
+                return { status: 'waiting' }
+              }
+            },
+          })
+        } finally {
+          hostLoginActive = false
+        }
       },
 
       history: {
@@ -898,6 +1265,9 @@ export default definePlugin(async (ctx) => {
       },
 
       async logout(account, op) {
+        stopStandaloneReloginPolling()
+        standaloneReloginOpen = false
+        standaloneReloginPending = null
         await authManager.removeConnection(account.id, account.credential, op)
         recommendService.invalidate()
         playlistApi.invalidatePlaylistCache()
@@ -2130,13 +2500,53 @@ export default definePlugin(async (ctx) => {
   })
 
   registerAction('login.submitCookie', async (input, op) => {
+    await client.ensurePermission(PERMISSION_KEYS.CREDENTIAL, op, {
+      notifyOnDenied: true,
+      contextLabel: '使用 Cookie 登录 QQ音乐',
+      forceToast: true,
+    })
     const parsed = parseUserCookieInput(String(input?.cookie || ''))
-    const verified = await authManager.enrichProfileAndVip(parsed, null, op)
+    const verified = await authManager.enrichProfileAndVip(parsed, null, op, {
+      preLoginVerify: true,
+    })
+    if (standaloneReloginOpen && !hostLoginActive) {
+      await completeStandaloneRelogin(verified, op)
+      return {
+        ok: true,
+        message: `验证成功：${verified.nickname || verified.uin}，已恢复登录状态`,
+      }
+    }
+    pendingCookieSession = verified
     pendingCookieCredential = authManager.stageLoginSession(verified)
     return {
       ok: true,
       message: `验证成功：${verified.nickname || verified.uin}，正在写入账号保险箱…`,
     }
+  })
+
+  registerAction('ui.toast', async (input) => {
+    const rawLevel = String(input?.level || 'info')
+    const level: 'info' | 'success' | 'warning' | 'error' =
+      rawLevel === 'success' || rawLevel === 'warning' || rawLevel === 'error' ? rawLevel : 'info'
+    const message = String(input?.message || '').trim()
+    if (!message) return { ok: false }
+    await ctx.ui.toast({ level, message }).catch(() => {})
+    return { ok: true }
+  })
+
+  registerAction('auth.openRelogin', async () => {
+    const expired = await authManager.getExpiredActiveSession()
+    const opened = await openStandaloneReloginModal(
+      {
+        connectionId: expired?.connectionId,
+        uin: expired?.uin,
+        nickname: expired?.nickname,
+        hasRefreshKey: false,
+        reason: '用户手动触发重新登录',
+      },
+      { manual: true },
+    )
+    return { ok: opened }
   })
 
   // MusicHubDrawer.vue & SettingsView.vue actions:
@@ -2231,6 +2641,10 @@ export default definePlugin(async (ctx) => {
   })
 
   registerAction('hub.poll', async (input, op) => {
+    if (Date.now() - lastBackgroundMaintenanceAt >= 10 * 60_000) {
+      lastBackgroundMaintenanceAt = Date.now()
+      void authManager.runBackgroundMaintenance(systemOperation(), 'poll').catch(() => {})
+    }
     const rawTab = input?.tab === 'sync' ? 'library' : input?.tab
     const targetTab: HubViewState['activeTab'] = ['explore', 'report', 'library', 'settings'].includes(
       rawTab,
@@ -2690,7 +3104,16 @@ export default definePlugin(async (ctx) => {
     }),
   )
 
+  // Periodic 30-minute Token Keeper so long-running desktop sessions renew `musickey` proactively before expiry
+  const tokenKeeperTimer = setInterval(() => {
+    lastBackgroundMaintenanceAt = Date.now()
+    void authManager.runBackgroundMaintenance(systemOperation(), 'timer').catch(() => {})
+  }, 30 * 60_000)
+  ;(tokenKeeperTimer as any).unref?.()
+
   ctx.effects.add(() => {
+    clearInterval(tokenKeeperTimer)
+    stopStandaloneReloginPolling()
     if (silentPlaylistsTimer) {
       clearTimeout(silentPlaylistsTimer)
       silentPlaylistsTimer = null

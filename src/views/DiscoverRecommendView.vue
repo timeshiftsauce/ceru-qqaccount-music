@@ -85,6 +85,10 @@ const openHubAction = useAction<{
     artworkUrl?: string
   }
 }>('hub.open')
+const toastAction = useAction<{ level?: 'info' | 'success' | 'warning' | 'error'; message: string }>(
+  'ui.toast',
+)
+const openReloginAction = useAction('auth.openRelogin')
 
 const activeTrackShelf = ref<'daily' | 'radar' | 'new'>('daily')
 const showAllTracks = ref(false)
@@ -92,6 +96,26 @@ const loadingInitial = ref(false)
 const refreshingAll = ref(false)
 const refreshingRadar = ref(false)
 const radioBusy = ref(false)
+const reloginBusy = ref(false)
+
+function notify(level: 'info' | 'success' | 'warning' | 'error', rawMsg: unknown) {
+  const message = (rawMsg instanceof Error ? rawMsg.message : String(rawMsg || '')).trim()
+  if (!message) return
+  if (/^未开启「.+?」权限/.test(message) || /登录已过期且自动续期失败/.test(message)) return
+  void toastAction({ level, message }).catch(() => {})
+}
+
+async function handleOpenRelogin() {
+  if (reloginBusy.value) return
+  reloginBusy.value = true
+  try {
+    await openReloginAction()
+  } catch (err) {
+    notify('error', err)
+  } finally {
+    reloginBusy.value = false
+  }
+}
 
 const trackShelfTabs = computed(() => {
   const tabs = []
@@ -166,6 +190,8 @@ async function handleRefreshAll() {
   refreshingAll.value = true
   try {
     await refreshAllAction()
+  } catch (err) {
+    notify('error', err)
   } finally {
     refreshingAll.value = false
   }
@@ -177,6 +203,8 @@ async function handleRefreshRadar() {
   try {
     await refreshRadarAction()
     activeTrackShelf.value = 'radar'
+  } catch (err) {
+    notify('error', err)
   } finally {
     refreshingRadar.value = false
   }
@@ -188,7 +216,7 @@ function playTrackList(list: HubSerializedTrack[], selected?: HubSerializedTrack
   void playAction({
     refs: list.map((t) => toCompactTrackRef(t.ref, t.title, t.artist)),
     ref: toCompactTrackRef(target.ref, target.title, target.artist),
-  })
+  }).catch((err) => notify('error', err))
 }
 
 async function toggleRadio(mode: 'guess' | 'current' = 'guess') {
@@ -200,6 +228,8 @@ async function toggleRadio(mode: 'guess' | 'current' = 'guess') {
     } else {
       await startRadioAction({ mode })
     }
+  } catch (err) {
+    notify('error', err)
   } finally {
     radioBusy.value = false
   }
@@ -210,6 +240,8 @@ async function stopAndRestoreRadio() {
   radioBusy.value = true
   try {
     await stopRadioAction({ restore: true })
+  } catch (err) {
+    notify('error', err)
   } finally {
     radioBusy.value = false
   }
@@ -223,16 +255,14 @@ function openPlaylist(pl: DiscoverSerializedPlaylist) {
     author: pl.author,
     trackCount: pl.trackCount,
     description: pl.description,
-  })
+  }).catch((err) => notify('error', err))
 }
 
 function importPlaylist(pl: DiscoverSerializedPlaylist) {
-  void importPlaylistCardAction({ ref: toPlainJson(pl.ref) })
+  void importPlaylistCardAction({ ref: toPlainJson(pl.ref) }).catch((err) => notify('error', err))
 }
 
 const playingPlaylistId = ref<string | null>(null)
-const miniToast = ref('')
-let miniToastTimer: ReturnType<typeof setTimeout> | null = null
 
 const ctxMenu = ref<{
   open: boolean
@@ -250,14 +280,6 @@ const ctxMenu = ref<{
   handlers: {},
 })
 
-function showMiniToast(msg: string) {
-  miniToast.value = msg
-  if (miniToastTimer) clearTimeout(miniToastTimer)
-  miniToastTimer = setTimeout(() => {
-    miniToast.value = ''
-  }, 2600)
-}
-
 function closeCtxMenu() {
   ctxMenu.value.open = false
 }
@@ -271,13 +293,13 @@ async function copyTextSafe(text: string, label: string) {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
-      showMiniToast(`已复制${label}`)
+      notify('success', `已复制${label}`)
       return
     }
   } catch {
     // Fallback below
   }
-  showMiniToast(`${label}：${text}`)
+  notify('info', `${label}：${text}`)
 }
 
 function handlePrefetchPlaylist(pl: DiscoverSerializedPlaylist) {
@@ -292,11 +314,12 @@ async function handleDirectPlayPlaylist(pl: DiscoverSerializedPlaylist) {
       ok?: boolean
       count?: number
     } | null
-    showMiniToast(
+    notify(
+      'success',
       res?.count ? `已开始播放「${pl.title}」(${res.count} 首)` : `已开始播放「${pl.title}」`,
     )
   } catch (err) {
-    showMiniToast(err instanceof Error ? err.message : '播放歌单失败')
+    notify('error', err)
   } finally {
     if (playingPlaylistId.value === pl.id) {
       playingPlaylistId.value = null
@@ -370,10 +393,14 @@ function openTrackMenu(e: MouseEvent, track: HubSerializedTrack, list: HubSerial
     ],
     handlers: {
       play: async () => {
-        await playAction({
-          refs: list.map((item) => toCompactTrackRef(item.ref, item.title, item.artist)),
-          ref: toCompactTrackRef(track.ref, track.title, track.artist),
-        })
+        try {
+          await playAction({
+            refs: list.map((item) => toCompactTrackRef(item.ref, item.title, item.artist)),
+            ref: toCompactTrackRef(track.ref, track.title, track.artist),
+          })
+        } catch (err) {
+          notify('error', err)
+        }
       },
       radio: async () => {
         try {
@@ -385,21 +412,20 @@ function openTrackMenu(e: MouseEvent, track: HubSerializedTrack, list: HubSerial
               : {}),
             seedTitle: String(track.title || ''),
           })) as { seedTitle?: string } | null
-          showMiniToast(`已围绕「${snap?.seedTitle || track.title}」开启相似漫游`)
+          notify('success', `已围绕「${snap?.seedTitle || track.title}」开启相似漫游`)
         } catch (err) {
-          showMiniToast(err instanceof Error ? err.message : '开启相似漫游失败')
+          notify('error', err || '开启相似漫游失败')
         }
       },
       like: async () => {
         try {
-          const res = await likeQqTrackAction({
+          await likeQqTrackAction({
             songMid: track.id,
             liked: true,
             songId: track.songId,
           })
-          showMiniToast(res?.message || `已收藏「${track.title}」到 QQ音乐「我喜欢」`)
         } catch (err) {
-          showMiniToast(err instanceof Error ? err.message : '收藏到 QQ音乐失败')
+          notify('error', err || '收藏到 QQ音乐失败')
         }
       },
       artist: () => {
@@ -426,7 +452,7 @@ function jumpToArtist(artistMid: string, artistName?: string) {
       mid: artistMid,
       name: artistName,
     },
-  })
+  }).catch((err) => notify('error', err))
 }
 
 function jumpToAlbum(
@@ -445,7 +471,7 @@ function jumpToAlbum(
       artworkUrl,
       artistName,
     },
-  })
+  }).catch((err) => notify('error', err))
 }
 
 const viewportRef = ref<HTMLElement | null>(null)
@@ -502,6 +528,8 @@ onMounted(async () => {
     if (!state.value?.dailyTracks?.length && state.value?.radarTracks?.length) {
       activeTrackShelf.value = 'radar'
     }
+  } catch (err) {
+    notify('error', err)
   } finally {
     loadingInitial.value = false
   }
@@ -511,10 +539,6 @@ onBeforeUnmount(() => {
   if (viewportResizeObserver) {
     viewportResizeObserver.disconnect()
     viewportResizeObserver = null
-  }
-  if (miniToastTimer) {
-    clearTimeout(miniToastTimer)
-    miniToastTimer = null
   }
 })
 </script>
@@ -528,6 +552,27 @@ onBeforeUnmount(() => {
     @scroll="handleViewportScroll"
   >
     <div class="am-page-inner" :style="isIsolatedFrame ? { paddingInline: '4px' } : undefined">
+      <!-- Expired Session Prompt Bar -->
+      <div v-if="state.authExpired && !state.signedIn" class="am-expired-strip">
+        <div class="am-expired-copy">
+          <strong>
+            QQ音乐账号{{
+              state.authExpiredAccountName ? `「${state.authExpiredAccountName}」` : ''
+            }}登录已过期
+          </strong>
+          <span>续期令牌已失效，重新登录后即可恢复今日私享 30 首与会员高音质曲库</span>
+        </div>
+        <UiButton
+          variant="primary"
+          size="sm"
+          pill
+          :loading="reloginBusy"
+          @click="handleOpenRelogin"
+        >
+          <span>重新登录 QQ音乐</span>
+        </UiButton>
+      </div>
+
       <!-- Subtle Editorial Subheader -->
       <div class="am-discover-topbar">
         <div class="am-discover-greeting">
@@ -536,7 +581,9 @@ onBeforeUnmount(() => {
             {{
               state.signedIn
                 ? `为 ${state.nickname || '你'} 实时定制`
-                : '登录右上角 QQ音乐账号可解锁专属每日 30 首'
+                : state.authExpired
+                  ? '当前处于访客模式，点击上方按钮可一键恢复登录'
+                  : '登录右上角 QQ音乐账号可解锁专属每日 30 首'
             }}
           </span>
         </div>
@@ -797,32 +844,6 @@ onBeforeUnmount(() => {
       </section>
     </div>
 
-    <Transition name="am-fade-slide">
-      <div
-        v-if="miniToast"
-        style="
-          position: sticky;
-          bottom: 14px;
-          margin: 8px auto 0;
-          width: fit-content;
-          max-width: 90%;
-          padding: 7px 14px;
-          border-radius: 999px;
-          background: var(--am-surface-glass);
-          backdrop-filter: blur(20px) saturate(180%);
-          border: 1px solid var(--am-border-strong);
-          box-shadow: var(--am-shadow-lg);
-          color: var(--am-fg);
-          font-size: 12.5px;
-          font-weight: 500;
-          z-index: 40;
-          pointer-events: none;
-        "
-      >
-        {{ miniToast }}
-      </div>
-    </Transition>
-
     <UiContextMenu
       :open="ctxMenu.open"
       :x="ctxMenu.x"
@@ -836,6 +857,37 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.am-expired-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--am-gold) 36%, var(--am-border));
+  background: var(--am-gold-soft);
+}
+
+.am-expired-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.am-expired-copy strong {
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--am-fg);
+}
+
+.am-expired-copy span {
+  font-size: 12px;
+  color: var(--am-fg-secondary);
+}
+
 .am-discover-topbar {
   display: flex;
   align-items: center;

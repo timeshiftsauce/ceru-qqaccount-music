@@ -231,9 +231,21 @@ export class QqPlaybackService {
               encCandidates,
               auth,
               operation,
-            ).catch(() => null)
+            ).catch((err) => {
+              operation.signal.throwIfAborted()
+              if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+                throw err
+              }
+              return null
+            })
             if (encHit) {
               this.rememberPlaybackVkey(songMid, encHit.url)
+              this.ctx.log?.info?.('[playback] QQ音乐音源解析成功 (QMCv2 加密无损流)', {
+                songMid,
+                targetQuality,
+                resolvedQuality: encHit.spec.quality,
+                ext: encHit.spec.ext,
+              })
               return {
                 ok: true,
                 url: encHit.url,
@@ -254,6 +266,13 @@ export class QqPlaybackService {
 
       if (plainHit) {
         this.rememberPlaybackVkey(songMid, plainHit.url)
+        this.ctx.log?.info?.('[playback] QQ音乐音源解析成功 (直出流)', {
+          songMid,
+          targetQuality,
+          resolvedQuality: plainHit.spec.quality,
+          ext: plainHit.spec.ext,
+          signedIn: Boolean(auth.session?.musickey),
+        })
         return {
           ok: true,
           url: plainHit.url,
@@ -276,8 +295,15 @@ export class QqPlaybackService {
           [{ spec: trialSpec, filename: `RS02${mediaMid}.mp3` }],
           auth,
           operation,
-        ).catch(() => null)
+        ).catch((err) => {
+          operation.signal.throwIfAborted()
+          if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+            throw err
+          }
+          return null
+        })
         if (trialHit) {
+          this.ctx.log?.info?.('[playback] QQ音乐降级播放官方试听片段', { songMid })
           void this.ctx.ui
             .toast({
               level: 'info',
@@ -295,6 +321,12 @@ export class QqPlaybackService {
 
       // Explicit VIP / copyright failure message (recovery: default allows cross-source `player.resolve` hook)
       const isSignedIn = !!auth.session?.musickey
+      this.ctx.log?.warn?.('[playback] QQ音乐音源不可用', {
+        songMid,
+        targetQuality,
+        payPlay: trackMeta.payPlay,
+        signedIn: isSignedIn,
+      })
       if (trackMeta.payPlay > 0) {
         return this.ctx.playback.failure({
           code: isSignedIn ? 'PERMISSION_DENIED' : 'AUTH_REQUIRED',
@@ -311,6 +343,15 @@ export class QqPlaybackService {
         recovery: { mode: 'default' },
       })
     } catch (error) {
+      // Allow `withAuthRetry` wrapper to catch `AUTH_EXPIRED`, refresh `musickey`, and retry `resolveTrack`!
+      if (error instanceof QqApiError && error.code === 'AUTH_EXPIRED' && auth.session) {
+        throw error
+      }
+      this.ctx.log?.warn?.('[playback] 解析 QQ音乐播放地址异常', {
+        resourceId: String(resource.id || ''),
+        code: error instanceof QqApiError ? error.code : 'INTERNAL',
+        message: error instanceof Error ? error.message : String(error),
+      })
       if (error instanceof QqApiError) {
         return this.ctx.playback.failure({
           code:

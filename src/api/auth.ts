@@ -63,6 +63,16 @@ function serializeCookieJar(jar: Record<string, string>): string {
     .join('; ')
 }
 
+export interface AuthExpiryNotice {
+  connectionId?: string
+  credential?: CredentialRef | null
+  uin?: string
+  nickname?: string
+  hasRefreshKey: boolean
+  reason: string
+  upstreamCode?: number
+}
+
 export function parseUserCookieInput(rawInput: string): QqSessionRecord {
   const trimmed = rawInput.trim()
   if (!trimmed) {
@@ -90,13 +100,16 @@ export function parseUserCookieInput(rawInput: string): QqSessionRecord {
       encryptUin: String(obj.encryptUin || obj.euin || '').trim(),
       musickey,
       loginType,
-      refreshKey: obj.refresh_key ? String(obj.refresh_key) : undefined,
-      refreshToken: obj.refresh_token ? String(obj.refresh_token) : undefined,
-      accessToken: obj.access_token ? String(obj.access_token) : undefined,
+      refreshKey: obj.refresh_key || obj.refreshKey ? String(obj.refresh_key || obj.refreshKey) : undefined,
+      refreshToken: obj.refresh_token || obj.refreshToken ? String(obj.refresh_token || obj.refreshToken) : undefined,
+      accessToken: obj.access_token || obj.accessToken ? String(obj.access_token || obj.accessToken) : undefined,
       openid: obj.openid ? String(obj.openid) : undefined,
       unionid: obj.unionid ? String(obj.unionid) : undefined,
+      expiredAt: Number(obj.expired_at ?? obj.expiredAt) || undefined,
+      needRefreshKeyIn: Number(obj.needRefreshKeyIn) || undefined,
       musickeyCreateTime: Number(obj.musickeyCreateTime) || Math.floor(Date.now() / 1000),
       keyExpiresIn: Number(obj.keyExpiresIn) || 259200,
+      authExpired: false,
       updatedAt: Date.now(),
     }
   }
@@ -124,17 +137,35 @@ export function parseUserCookieInput(rawInput: string): QqSessionRecord {
   const loginType: 1 | 2 =
     Number(map.tmeLoginType) === 1 || musickey.startsWith('W_X') ? 1 : 2
 
+  const createTimeRaw = Number(map.psrf_musickey_createtime || 0)
+  const musickeyCreateTime =
+    createTimeRaw > 1e11
+      ? Math.floor(createTimeRaw / 1000)
+      : createTimeRaw > 1e9
+        ? Math.floor(createTimeRaw)
+        : Math.floor(Date.now() / 1000)
+  const expiredAtRaw = Number(map.psrf_access_token_expiresAt || 0)
+
   return {
     uin,
     encryptUin: String(map.euin || map.encryptUin || '').trim(),
     musickey,
     loginType,
-    refreshKey: map.qm_refresh_key || map.refresh_key || undefined,
-    musickeyCreateTime: Math.floor(Date.now() / 1000),
+    refreshKey: map.qm_refresh_key || map.psrf_refresh_key || map.refresh_key || undefined,
+    refreshToken: map.psrf_qqrefresh_token || map.wxrefresh_token || map.refresh_token || undefined,
+    accessToken: map.psrf_qqaccess_token || map.wxaccess_token || map.access_token || undefined,
+    openid: map.psrf_qqopenid || map.wxopenid || map.openid || undefined,
+    unionid: map.psrf_qqunionid || map.wxunionid || map.unionid || undefined,
+    ...(expiredAtRaw > 0 ? { expiredAt: expiredAtRaw } : {}),
+    musickeyCreateTime,
     keyExpiresIn: 259200,
+    authExpired: false,
     updatedAt: Date.now(),
   }
 }
+
+const TRANSIENT_REFRESH_BACKOFF_MS = 5 * 60_000
+const DEFAULT_MAX_PROACTIVE_REFRESH_SEC = 12 * 3600 // Renew every 12h well ahead of Tencent's ~24h Q_H_L_ cliff
 
 export class QqAuthManager {
   private sessionsByConnection = new Map<string, QqSessionRecord>()
@@ -142,11 +173,22 @@ export class QqAuthManager {
   private pendingAdoptedSessions: QqSessionRecord[] = []
   private storageLoaded = false
   private refreshingTasks = new Map<string, Promise<QqSessionRecord>>()
+  private lastTransientRefreshFailAt = new Map<string, number>()
+  private onAuthExpiredHandler?: (notice: AuthExpiryNotice) => Promise<void> | void
+  private onSessionRefreshedHandler?: (session: QqSessionRecord) => Promise<void> | void
 
   constructor(
     private readonly ctx: PluginContext,
     private readonly client: QqMusicClient,
   ) {}
+
+  setAuthLifecycleHooks(hooks: {
+    onAuthExpired?: (notice: AuthExpiryNotice) => Promise<void> | void
+    onSessionRefreshed?: (session: QqSessionRecord) => Promise<void> | void
+  }): void {
+    this.onAuthExpiredHandler = hooks.onAuthExpired
+    this.onSessionRefreshedHandler = hooks.onSessionRefreshed
+  }
 
   async ensureLoaded(): Promise<void> {
     if (this.storageLoaded) return
@@ -161,8 +203,20 @@ export class QqAuthManager {
         if (rec.connectionId) this.sessionsByConnection.set(rec.connectionId, rec)
         this.sessionsByUin.set(rec.uin, rec)
       }
-    } catch {
-      // Fresh install or empty storage
+      this.ctx.log?.info?.('[auth] 已加载本地 QQ音乐会话缓存', {
+        sessionCount: this.sessionsByConnection.size,
+        accounts: [...this.sessionsByConnection.values()].map((s) => ({
+          uin: s.uin,
+          loginType: s.loginType === 1 ? 'wx' : 'qq',
+          hasRefreshKey: Boolean(s.refreshKey),
+          authExpired: Boolean(s.authExpired),
+          cookieOverridden: Boolean(s.cookieOverridden),
+        })),
+      })
+    } catch (err) {
+      this.ctx.log?.warn?.('[auth] 读取本地 QQ音乐会话缓存失败', {
+        message: err instanceof Error ? err.message : String(err),
+      })
     }
   }
 
@@ -179,13 +233,106 @@ export class QqAuthManager {
     } as unknown as JsonValue)
   }
 
+  getCachedSession(connectionId?: string): QqSessionRecord | null {
+    if (connectionId && this.sessionsByConnection.has(connectionId)) {
+      return this.sessionsByConnection.get(connectionId)!
+    }
+    return this.sessionsByConnection.values().next().value || null
+  }
+
   stageLoginSession(record: QqSessionRecord): string {
-    this.pendingAdoptedSessions.unshift(record)
+    const clean: QqSessionRecord = {
+      ...record,
+      authExpired: false,
+      lastVerifiedAt: Date.now(),
+      updatedAt: Date.now(),
+    }
+    this.pendingAdoptedSessions.unshift(clean)
     if (this.pendingAdoptedSessions.length > 8) {
       this.pendingAdoptedSessions.length = 8
     }
-    this.sessionsByUin.set(record.uin, record)
-    return buildSessionCookie(record)
+    this.sessionsByUin.set(clean.uin, clean)
+    this.ctx.log?.info?.('[auth] 已暂存待绑定 QQ音乐登录凭据', {
+      uin: clean.uin,
+      loginType: clean.loginType === 1 ? 'wx' : 'qq',
+      hasRefreshKey: Boolean(clean.refreshKey),
+      hasRefreshToken: Boolean(clean.refreshToken),
+      keyExpiresIn: clean.keyExpiresIn,
+      needRefreshKeyIn: clean.needRefreshKeyIn || 0,
+    })
+    return buildSessionCookie(clean)
+  }
+
+  async getExpiredActiveSession(): Promise<{
+    connectionId: string
+    uin?: string
+    nickname?: string
+  } | null> {
+    await this.ensureLoaded()
+    const current = await this.ctx.accounts.current(ACCOUNT_ID).catch(() => null)
+    if (!current || !current.connectionId) return null
+    const saved = this.sessionsByConnection.get(current.connectionId)
+    if (current.expired || saved?.authExpired) {
+      return {
+        connectionId: current.connectionId,
+        uin: saved?.uin,
+        nickname: saved?.nickname || (current as any).displayName || saved?.uin,
+      }
+    }
+    return null
+  }
+
+  /**
+   * Used when `LoginModal.vue` is auto-opened via `ctx.ui.openView('login')` after token + refresh_key expiry.
+   * Recovers the active host connection in-place via `cookieOverridden: true` without requiring a host restart.
+   */
+  async adoptStandaloneReloginSession(
+    rawSession: QqSessionRecord,
+    operation: OperationContext,
+  ): Promise<{ recovered: boolean; session: QqSessionRecord }> {
+    await this.ensureLoaded()
+    await this.client.ensurePermission('tx.credential', operation, true, {
+      contextLabel: '完成 QQ音乐重新登录',
+      forceToast: true,
+    })
+    const current = await this.ctx.accounts.current(ACCOUNT_ID).catch(() => null)
+    const enriched = await this.enrichProfileAndVip(rawSession, null, operation, {
+      preLoginVerify: false,
+    }).catch(() => ({
+      ...rawSession,
+      updatedAt: Date.now(),
+    }))
+    if (current && !current.expired && current.connectionId) {
+      const prev = this.sessionsByConnection.get(current.connectionId)
+      const next: QqSessionRecord = {
+        ...enriched,
+        connectionId: current.connectionId,
+        credentialId: prev?.credentialId,
+        boundPlatformId: prev?.boundPlatformId || prev?.uin || enriched.uin,
+        cookieOverridden: true,
+        authExpired: false,
+        lastRefreshAt: Date.now(),
+        lastVerifiedAt: Date.now(),
+        updatedAt: Date.now(),
+      }
+      this.sessionsByConnection.set(current.connectionId, next)
+      this.sessionsByUin.set(next.uin, next)
+      this.lastTransientRefreshFailAt.delete(current.connectionId)
+      await this.persistSessions()
+      this.ctx.log?.info?.('[auth] 弹窗内重新登录成功，已原地恢复当前 QQ音乐连接会话', {
+        connectionId: current.connectionId,
+        uin: next.uin,
+        nickname: next.nickname || '',
+        vipLevel: next.vipLevel || 'FREE',
+        hasRefreshKey: Boolean(next.refreshKey),
+      })
+      if (this.onSessionRefreshedHandler) {
+        await this.onSessionRefreshedHandler(next)
+      }
+      return { recovered: true, session: next }
+    }
+    this.stageLoginSession(enriched)
+    return { recovered: false, session: enriched }
   }
 
   async bindSessionToConnection(
@@ -194,31 +341,120 @@ export class QqAuthManager {
     operation: OperationContext,
   ): Promise<{ session: QqSessionRecord; profile: PluginAccountProfile }> {
     await this.ensureLoaded()
+    await this.client.ensurePermission('tx.credential', operation, true, {
+      contextLabel: '完成 QQ音乐账号登录与资料同步',
+      forceToast: true,
+    })
 
-    let record =
-      this.pendingAdoptedSessions.shift() ||
-      this.sessionsByConnection.get(connectionId) ||
-      undefined
+    const existingConn = this.sessionsByConnection.get(connectionId)
+    const stagedCandidate = this.pendingAdoptedSessions[0]
+    let record = stagedCandidate || existingConn || undefined
 
     if (!record) {
-      // Fallback: probe active profile via Vault credential on u.y.qq.com
       const probed = await this.probeSessionViaCredential(credential, operation)
       record = probed
     }
 
-    record.connectionId = connectionId
-    record.credentialId = credential.id
-    const enriched = await this.enrichProfileAndVip(record, credential, operation)
+    let enriched: QqSessionRecord
+    try {
+      enriched = await this.enrichProfileAndVip(record, credential, operation)
+    } catch (err) {
+      if (
+        record?.uin &&
+        record?.musickey &&
+        !(
+          err instanceof QqApiError &&
+          (err.code === 'PERMISSION_DENIED' || err.code === 'AUTH_EXPIRED' || err.code === 'AUTH_REQUIRED')
+        )
+      ) {
+        this.ctx.log?.warn?.('[auth] 绑定账号拉取详细资料遇瞬时异常，回退使用已验证登录资料', {
+          uin: record.uin,
+          message: err instanceof Error ? err.message : String(err),
+        })
+        enriched = { ...record, updatedAt: Date.now() }
+      } else {
+        throw err
+      }
+    }
+
+    if (stagedCandidate && this.pendingAdoptedSessions[0] === stagedCandidate) {
+      this.pendingAdoptedSessions.shift()
+    }
+
+    // Compatibility with un-updated desktop hosts:
+    // Older hosts check `state.rows.some(row => row.id !== connection.id && row.platformId === details.platformId)`
+    // even against `row.expired === true` rows and swallow collisions as "无法添加账号，请确认账号资料或是否已登录".
+    const currentHost = await this.ctx.accounts.current(ACCOUNT_ID).catch(() => null)
+    let boundPlatformId: string
+    if (existingConn) {
+      boundPlatformId =
+        existingConn.uin === enriched.uin
+          ? existingConn.boundPlatformId || enriched.uin
+          : enriched.uin
+    } else if (currentHost?.connectionId === connectionId) {
+      boundPlatformId = enriched.uin
+    } else {
+      let liveSameUin: QqSessionRecord | undefined
+      const staleConnectionIds: string[] = []
+      for (const [savedConnId, savedSession] of this.sessionsByConnection.entries()) {
+        if (savedConnId === connectionId || savedSession.uin !== enriched.uin) continue
+        const liveCred = await this.ctx.credentials.get(savedConnId).catch(() => null)
+        if (liveCred) {
+          liveSameUin = savedSession
+        } else {
+          staleConnectionIds.push(savedConnId)
+        }
+      }
+      for (const staleId of staleConnectionIds) {
+        this.sessionsByConnection.delete(staleId)
+      }
+      if (liveSameUin) {
+        boundPlatformId = liveSameUin.boundPlatformId || enriched.uin
+        if (this.ctx.ui && typeof this.ctx.ui.toast === 'function') {
+          void this.ctx.ui
+            .toast({
+              level: 'warning',
+              message: `QQ音乐账号「${enriched.nickname || enriched.uin}」已处于登录状态，请在右上角账号菜单直接切换`,
+            })
+            .catch(() => {})
+        }
+      } else {
+        const suffix = String(connectionId || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 8)
+        boundPlatformId = suffix ? `${enriched.uin}#${suffix}` : enriched.uin
+      }
+    }
+
+    enriched = {
+      ...enriched,
+      connectionId,
+      credentialId: credential.id,
+      boundPlatformId,
+      cookieOverridden: Boolean(stagedCandidate ? false : enriched.cookieOverridden),
+      authExpired: false,
+      lastVerifiedAt: Date.now(),
+      updatedAt: Date.now(),
+    }
     this.sessionsByConnection.set(connectionId, enriched)
     this.sessionsByUin.set(enriched.uin, enriched)
+    this.lastTransientRefreshFailAt.delete(connectionId)
     await this.persistSessions()
+
+    this.ctx.log?.info?.('[auth] QQ音乐账号绑定完成', {
+      connectionId,
+      uin: enriched.uin,
+      boundPlatformId,
+      nickname: enriched.nickname || '',
+      loginType: enriched.loginType === 1 ? 'wx' : 'qq',
+      vipLevel: enriched.vipLevel || 'FREE',
+      hasRefreshKey: Boolean(enriched.refreshKey),
+    })
 
     return {
       session: enriched,
       profile: {
-        id: enriched.uin,
-        displayName: enriched.nickname || `QQ音乐用户 ${enriched.uin}`,
-        ...(enriched.avatarUrl ? { avatar: enriched.avatarUrl } : {}),
+        id: boundPlatformId,
+        displayName: (enriched.nickname || `QQ音乐用户 ${enriched.uin}`).slice(0, 180),
+        ...(enriched.avatarUrl ? { avatar: ensureHttpsUrl(enriched.avatarUrl) } : {}),
         ...(enriched.vipLevel === 'VIP' || enriched.vipLevel === 'SVIP' ? { vip: true } : {}),
       },
     }
@@ -238,6 +474,7 @@ export class QqAuthManager {
         platform: 'web',
         credential,
         operation,
+        permissionContext: '验证 QQ音乐账号登录状态',
       },
     )
     const uin = String(
@@ -249,7 +486,7 @@ export class QqAuthManager {
       throw new QqApiError('AUTH_REQUIRED', '无法识别 QQ音乐登录账号信息')
     }
     const existing = this.sessionsByUin.get(uin)
-    if (existing) return { ...existing }
+    if (existing) return { ...existing, authExpired: false }
     return {
       uin,
       encryptUin: '',
@@ -257,6 +494,7 @@ export class QqAuthManager {
       loginType: 2,
       musickeyCreateTime: Math.floor(Date.now() / 1000),
       keyExpiresIn: 259200,
+      authExpired: false,
       updatedAt: Date.now(),
     }
   }
@@ -265,6 +503,7 @@ export class QqAuthManager {
     session: QqSessionRecord,
     credential: CredentialRef | null | undefined,
     operation: OperationContext,
+    opts?: { preLoginVerify?: boolean },
   ): Promise<QqSessionRecord> {
     const [baseResp, vipResp] = await this.client.batchRpc(
       [
@@ -287,8 +526,20 @@ export class QqAuthManager {
         session,
         credential: credential ?? null,
         operation,
+        preLoginVerify: opts?.preLoginVerify,
+        permissionContext: '读取 QQ音乐账号资料与会员状态',
       },
     )
+
+    const vipNode = vipResp?.data || {}
+    const verifiedUin = String(
+      vipNode?.userinfo?.uin || vipNode?.identity?.uin || vipNode?.uin || '',
+    )
+      .replace(/^o+/i, '')
+      .trim()
+    if (opts?.preLoginVerify && (!verifiedUin || verifiedUin === '0')) {
+      throw new QqApiError('AUTH_EXPIRED', '所提供的 QQ音乐 Cookie 已失效或未登录，请重新获取')
+    }
 
     const baseMap = baseResp?.data?.map_userinfo || {}
     const userNode =
@@ -307,7 +558,6 @@ export class QqAuthManager {
       userNode?.encrypt_uin || session.encryptUin || '',
     ).trim()
 
-    const vipNode = vipResp?.data || {}
     const isSvip = Number(vipNode?.svip ?? vipNode?.identity?.HugeVip ?? 0) > 0
     const isVip =
       isSvip ||
@@ -323,13 +573,45 @@ export class QqAuthManager {
       ...(avatarUrl ? { avatarUrl } : {}),
       vipLevel: isSvip ? 'SVIP' : isVip ? 'VIP' : 'FREE',
       ...(vipExpireAt ? { vipExpireAt } : {}),
+      authExpired: false,
+      lastVerifiedAt: Date.now(),
       updatedAt: Date.now(),
     }
   }
 
+  private getTokenAgeAndWindow(session: QqSessionRecord): {
+    ageSec: number
+    ttlSec: number
+    refreshAfterSec: number
+  } {
+    const nowSec = Math.floor(Date.now() / 1000)
+    const createdSec =
+      session.musickeyCreateTime > 1e11
+        ? Math.floor(session.musickeyCreateTime / 1000)
+        : session.musickeyCreateTime > 0
+          ? session.musickeyCreateTime
+          : nowSec
+    const ttlSec = session.keyExpiresIn > 0 ? session.keyExpiresIn : 259200
+    const ageSec = Math.max(0, nowSec - createdSec)
+    const refreshAfterSec =
+      session.needRefreshKeyIn && session.needRefreshKeyIn > 0
+        ? Math.max(1800, session.needRefreshKeyIn - 1800)
+        : Math.min(Math.max(3600, Math.floor(ttlSec * 0.5)), DEFAULT_MAX_PROACTIVE_REFRESH_SEC)
+    return { ageSec, ttlSec, refreshAfterSec }
+  }
+
+  private shouldProactivelyRefresh(session: QqSessionRecord): boolean {
+    if (!session.refreshKey || !session.musickey || session.authExpired) return false
+    const key = session.connectionId || session.uin
+    const lastTransientFail = this.lastTransientRefreshFailAt.get(key) || 0
+    if (Date.now() - lastTransientFail < TRANSIENT_REFRESH_BACKOFF_MS) return false
+    const { ageSec, refreshAfterSec } = this.getTokenAgeAndWindow(session)
+    return ageSec >= refreshAfterSec
+  }
+
   /**
    * Resolves the active (or `operation.connectionId`-scoped) account context and performs
-   * silent `refresh_key` renewal when `musickey` is approaching expiration.
+   * proactive `refresh_key` renewal when `musickey` reaches its renewal window.
    */
   async getAuthContext(
     operation: OperationContext,
@@ -339,7 +621,7 @@ export class QqAuthManager {
     const current = await this.ctx.accounts.current(ACCOUNT_ID)
     if (!current || current.expired) {
       if (options?.required) {
-        throw new QqApiError('AUTH_REQUIRED', '请先从右上角账号菜单登录 QQ音乐账号')
+        throw new QqApiError('AUTH_REQUIRED', '请先登录 QQ音乐账号')
       }
       return { session: null, credential: null }
     }
@@ -352,42 +634,75 @@ export class QqAuthManager {
     const credential = await this.ctx.credentials.get(targetConnId)
     let session = this.sessionsByConnection.get(targetConnId) || null
 
+    if (session?.authExpired) {
+      if (options?.required) {
+        throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录状态已过期，请重新登录')
+      }
+      return { session: null, credential: null }
+    }
+
     if (session && this.shouldProactivelyRefresh(session)) {
-      session = await this.refreshSession(session, operation).catch(() => session)
+      const { ageSec, ttlSec, refreshAfterSec } = this.getTokenAgeAndWindow(session)
+      try {
+        session = await this.refreshSession(
+          session,
+          operation,
+          `proactive(age=${ageSec}s>=${refreshAfterSec}s,ttl=${ttlSec}s)`,
+        )
+      } catch (err) {
+        if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+          await this.handleIrrecoverableAuthExpiry(session, credential, {
+            reason: `主动续期时 refresh_key 已失效: ${err.message}`,
+            upstreamCode: err.upstreamCode,
+          })
+          if (options?.required) throw err
+          return { session: null, credential: null }
+        }
+        this.lastTransientRefreshFailAt.set(targetConnId, Date.now())
+      }
     }
 
     return { session, credential }
   }
 
-  private shouldProactivelyRefresh(session: QqSessionRecord): boolean {
-    if (!session.refreshKey || !session.musickey) return false
-    const nowSec = Math.floor(Date.now() / 1000)
-    const created = session.musickeyCreateTime > 1e11
-      ? Math.floor(session.musickeyCreateTime / 1000)
-      : session.musickeyCreateTime
-    const ttl = session.keyExpiresIn > 0 ? session.keyExpiresIn : 259200
-    // Renew 20 minutes before expiry
-    return nowSec >= created + ttl - 1200
-  }
-
   async refreshSession(
     session: QqSessionRecord,
     operation: OperationContext,
+    reason = 'reactive',
   ): Promise<QqSessionRecord> {
     if (!session.refreshKey || !session.musickey) {
-      throw new QqApiError('AUTH_EXPIRED', '当前会话不含 refresh_key，无法自动续期')
+      this.ctx.log?.warn?.('[auth] 当前 QQ音乐会话缺少 refresh_key，无法自动续期（通常来自无 refresh_key 的纯 Cookie 登录）', {
+        uin: session.uin,
+        loginType: session.loginType === 1 ? 'wx' : 'qq',
+        reason,
+      })
+      throw new QqApiError('AUTH_EXPIRED', '当前会话不含续期令牌 (refresh_key)，请重新扫码登录')
     }
     const key = session.connectionId || session.uin
     const existing = this.refreshingTasks.get(key)
     if (existing) return existing
 
+    const { ageSec, ttlSec } = this.getTokenAgeAndWindow(session)
+    const startedAt = Date.now()
+    this.ctx.log?.info?.('[auth] 开始自动续期 QQ音乐登录令牌', {
+      uin: session.uin,
+      connectionId: session.connectionId || '',
+      loginType: session.loginType === 1 ? 'wx' : 'qq',
+      reason,
+      ageSec,
+      ttlSec,
+      hasRefreshToken: Boolean(session.refreshToken),
+      hasAccessToken: Boolean(session.accessToken),
+    })
+
     const task = (async () => {
+      const cleanUin = String(session.uin).replace(/^o+/i, '').trim()
       const param =
         session.loginType === 1
           ? {
               openid: session.openid || '',
               refresh_token: session.refreshToken || '',
-              str_musicid: session.uin,
+              str_musicid: cleanUin,
               musickey: session.musickey,
               unionid: session.unionid || '',
               refresh_key: session.refreshKey,
@@ -397,32 +712,75 @@ export class QqAuthManager {
               openid: session.openid || '',
               access_token: session.accessToken || '',
               refresh_token: session.refreshToken || '',
-              expired_in: 1800000000,
-              musicid: Number(session.uin) || 0,
+              expired_in: Number(session.expiredAt) || 0,
+              musicid: Number(cleanUin) || 0,
+              str_musicid: cleanUin,
               musickey: session.musickey,
               refresh_key: session.refreshKey,
               loginMode: 2,
             }
 
-      const data = await this.client.rpc<any>(
-        {
-          module: 'music.login.LoginServer',
-          method: 'Login',
-          param,
-        },
-        {
-          platform: 'android',
-          session,
-          operation,
-        },
-      )
+      let sub: any
+      try {
+        ;[sub] = await this.client.batchRpc(
+          [
+            {
+              module: 'music.login.LoginServer',
+              method: 'Login',
+              param,
+            },
+          ],
+          {
+            platform: 'android',
+            session: { ...session, cookieOverridden: true },
+            credential: null,
+            operation,
+            permissionContext: '自动续期 QQ音乐登录凭据',
+          },
+        )
+      } catch (err) {
+        this.ctx.log?.warn?.('[auth] QQ音乐令牌续期请求异常', {
+          uin: session.uin,
+          reason,
+          code: err instanceof QqApiError ? err.code : 'UNKNOWN',
+          upstreamCode: (err instanceof QqApiError ? err.upstreamCode : undefined) ?? null,
+          elapsedMs: Date.now() - startedAt,
+          message: err instanceof Error ? err.message : String(err),
+        })
+        throw err
+      }
+
+      const subCode = Number(sub?.code ?? -1)
+      const data = sub?.data ?? sub
+      if (subCode !== 0) {
+        // Map LoginServer auth/parameter/restriction failure codes to irrecoverable AUTH_EXPIRED
+        const irrecoverableCodes = new Set([1000, 1002, 20261, 20272, 20274, 20277, 20278, 20279, 20450, 104400, 104401])
+        const errCode: QqApiError['code'] = irrecoverableCodes.has(subCode)
+          ? 'AUTH_EXPIRED'
+          : 'NETWORK_ERROR'
+        this.ctx.log?.error?.('[auth] QQ音乐 LoginServer 拒绝续期请求', {
+          uin: session.uin,
+          loginType: session.loginType === 1 ? 'wx' : 'qq',
+          reason,
+          subCode,
+          errCode,
+          elapsedMs: Date.now() - startedAt,
+        })
+        throw new QqApiError(errCode, `刷新 QQ音乐登录令牌失败 (错误码 ${subCode})`, subCode)
+      }
 
       const newMusickey = String(data?.musickey || data?.musicKey || '').trim()
-      const returnedUin = String(data?.str_musicid || data?.musicid || session.uin)
+      const returnedUin = String(data?.str_musicid || data?.musicid || cleanUin)
         .replace(/^o+/i, '')
         .trim()
-      if (!newMusickey || (returnedUin && returnedUin !== session.uin)) {
-        throw new QqApiError('AUTH_EXPIRED', '刷新 QQ音乐令牌失败')
+      if (!newMusickey || (returnedUin && returnedUin !== cleanUin)) {
+        this.ctx.log?.error?.('[auth] QQ音乐续期响应缺少有效 musickey 或账号不匹配', {
+          uin: cleanUin,
+          returnedUin,
+          hasNewMusickey: Boolean(newMusickey),
+          elapsedMs: Date.now() - startedAt,
+        })
+        throw new QqApiError('AUTH_EXPIRED', '刷新 QQ音乐令牌未返回有效凭据，请重新登录')
       }
 
       const next: QqSessionRecord = {
@@ -431,15 +789,39 @@ export class QqAuthManager {
         refreshKey: String(data?.refresh_key || session.refreshKey),
         refreshToken: data?.refresh_token ? String(data.refresh_token) : session.refreshToken,
         accessToken: data?.access_token ? String(data.access_token) : session.accessToken,
-        encryptUin: String(data?.encryptUin || session.encryptUin || ''),
+        openid: data?.openid ? String(data.openid) : session.openid,
+        unionid: data?.unionid ? String(data.unionid) : session.unionid,
+        expiredAt: Number(data?.expired_at) || session.expiredAt,
+        needRefreshKeyIn: Number(data?.needRefreshKeyIn) || session.needRefreshKeyIn,
+        encryptUin: String(data?.encryptUin || data?.euin || session.encryptUin || ''),
         musickeyCreateTime: Number(data?.musickeyCreateTime) || Math.floor(Date.now() / 1000),
         keyExpiresIn: Number(data?.keyExpiresIn) || session.keyExpiresIn || 259200,
         cookieOverridden: true,
+        authExpired: false,
+        lastRefreshAt: Date.now(),
+        lastVerifiedAt: Date.now(),
         updatedAt: Date.now(),
       }
-      if (next.connectionId) this.sessionsByConnection.set(next.connectionId, next)
+      if (next.connectionId) {
+        this.sessionsByConnection.set(next.connectionId, next)
+        this.lastTransientRefreshFailAt.delete(next.connectionId)
+      }
       this.sessionsByUin.set(next.uin, next)
       await this.persistSessions()
+
+      this.ctx.log?.info?.('[auth] QQ音乐令牌自动续期成功', {
+        uin: next.uin,
+        connectionId: next.connectionId || '',
+        loginType: next.loginType === 1 ? 'wx' : 'qq',
+        reason,
+        keyExpiresIn: next.keyExpiresIn,
+        needRefreshKeyIn: next.needRefreshKeyIn || 0,
+        elapsedMs: Date.now() - startedAt,
+      })
+
+      if (this.onSessionRefreshedHandler) {
+        await this.onSessionRefreshedHandler(next)
+      }
       return next
     })().finally(() => {
       this.refreshingTasks.delete(key)
@@ -449,9 +831,125 @@ export class QqAuthManager {
     return task
   }
 
+  async handleIrrecoverableAuthExpiry(
+    session: QqSessionRecord | null,
+    credential: CredentialRef | null | undefined,
+    details: { reason: string; upstreamCode?: number },
+  ): Promise<void> {
+    const alreadyExpired = Boolean(session?.authExpired)
+    if (session) {
+      const marked: QqSessionRecord = {
+        ...session,
+        authExpired: true,
+        updatedAt: Date.now(),
+      }
+      if (marked.connectionId) this.sessionsByConnection.set(marked.connectionId, marked)
+      this.sessionsByUin.set(marked.uin, marked)
+      await this.persistSessions().catch(() => {})
+    }
+
+    if (!alreadyExpired) {
+      this.ctx.log?.error?.('[auth] QQ音乐登录凭据已失效且无法自动续期，切换为待重新登录状态', {
+        connectionId: session?.connectionId || '',
+        uin: session?.uin || '',
+        nickname: session?.nickname || '',
+        hasRefreshKey: Boolean(session?.refreshKey),
+        upstreamCode: details.upstreamCode ?? null,
+        reason: details.reason,
+      })
+    }
+
+    if (this.onAuthExpiredHandler) {
+      await this.onAuthExpiredHandler({
+        connectionId: session?.connectionId,
+        credential: credential ?? null,
+        uin: session?.uin,
+        nickname: session?.nickname,
+        hasRefreshKey: Boolean(session?.refreshKey),
+        reason: details.reason,
+        upstreamCode: details.upstreamCode,
+      })
+    }
+  }
+
+  /**
+   * Verifies that the session's `musickey` is genuinely accepted by QQ Music servers.
+   * Uses `music.UserInfo.userInfoServer.GetLoginUserInfo` (which returns `code=1000` on expired keys)
+   * and cross-checks `VipLogin.VipLoginInter.vip_login_base` (`uin != 0`) so expired tokens are never silently missed.
+   */
+  async verifySessionAlive(
+    session: QqSessionRecord | null,
+    credential: CredentialRef | null,
+    operation: OperationContext,
+    options?: { silentPermission?: boolean; timeoutMs?: number },
+  ): Promise<void> {
+    const timeoutMs = options?.timeoutMs ?? 4500
+    const silent = Boolean(options?.silentPermission)
+
+    if (session?.musickey) {
+      const [userSub] = await this.client.batchRpc(
+        [
+          {
+            module: 'music.UserInfo.userInfoServer',
+            method: 'GetLoginUserInfo',
+            param: {},
+          },
+        ],
+        {
+          platform: 'android',
+          session,
+          credential,
+          operation,
+          timeoutMs,
+          silentPermissionToast: silent,
+          skipPermissionPrompt: silent,
+        },
+      )
+      const subCode = Number(userSub?.code ?? 0)
+      if (subCode === 1000 || subCode === 1002 || subCode === 104400 || subCode === 104401) {
+        throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录令牌已过期', subCode)
+      }
+      if (subCode === 0) {
+        session.lastVerifiedAt = Date.now()
+        return
+      }
+    }
+
+    const vipData = await this.client.rpc<any>(
+      {
+        module: 'VipLogin.VipLoginInter',
+        method: 'vip_login_base',
+        param: {},
+      },
+      {
+        platform: 'web',
+        session,
+        credential,
+        operation,
+        timeoutMs,
+        silentPermissionToast: silent,
+        skipPermissionPrompt: silent,
+      },
+    )
+    const vipUin = String(
+      vipData?.userinfo?.uin || vipData?.identity?.uin || vipData?.uin || '',
+    )
+      .replace(/^o+/i, '')
+      .trim()
+    const isLoggedOut =
+      Number(vipData?.identity?.login ?? 1) === 0 && (!vipUin || vipUin === '0')
+    if ((!vipUin || vipUin === '0') && (isLoggedOut || session?.uin)) {
+      throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录会话已失效 (uin=0)', 1000)
+    }
+    if (session) {
+      session.lastVerifiedAt = Date.now()
+    }
+  }
+
   /**
    * Executes an authenticated action and automatically retries once after silent `refresh_key` renewal
-   * if upstream returns `AUTH_EXPIRED`.
+   * if upstream returns `AUTH_EXPIRED`. If renewal also fails, triggers `handleIrrecoverableAuthExpiry`
+   * so the UI immediately exits ghost signed-in state and prompts the user to re-login.
    */
   async withAuthRetry<T>(
     operation: OperationContext,
@@ -465,19 +963,112 @@ export class QqAuthManager {
       if (error instanceof QqApiError && error.code === 'AUTH_EXPIRED' && auth.session) {
         if (auth.session.refreshKey) {
           try {
-            const refreshed = await this.refreshSession(auth.session, operation)
+            const refreshed = await this.refreshSession(
+              auth.session,
+              operation,
+              `reactive(upstreamCode=${error.upstreamCode ?? 'unknown'})`,
+            )
             return await fn({ session: refreshed, credential: null })
-          } catch {
-            // Refresh failed -> double check and mark expired
+          } catch (refreshErr) {
+            const isNetworkOnly =
+              !(refreshErr instanceof QqApiError && refreshErr.code === 'AUTH_EXPIRED')
+            if (isNetworkOnly) {
+              this.ctx.log?.warn?.('[auth] 被动续期遇瞬时网络错误，暂不销毁会话', {
+                uin: auth.session.uin,
+                message: refreshErr instanceof Error ? refreshErr.message : String(refreshErr),
+              })
+              throw error
+            }
+            await this.handleIrrecoverableAuthExpiry(auth.session, auth.credential, {
+              reason: refreshErr instanceof Error ? refreshErr.message : '续期令牌已过期',
+              upstreamCode:
+                refreshErr instanceof QqApiError ? refreshErr.upstreamCode : error.upstreamCode,
+            })
+            if (!required) {
+              return await fn({ session: null, credential: null })
+            }
+            throw refreshErr
           }
         }
-        if (auth.session.connectionId && auth.credential) {
-          await this.ctx.accounts
-            .reportExpired(ACCOUNT_ID, auth.session.connectionId, auth.credential)
-            .catch(() => false)
+
+        await this.handleIrrecoverableAuthExpiry(auth.session, auth.credential, {
+          reason: 'musickey 已过期且当前会话不含 refresh_key',
+          upstreamCode: error.upstreamCode,
+        })
+        if (!required) {
+          return await fn({ session: null, credential: null })
         }
       }
       throw error
+    }
+  }
+
+  /**
+   * Periodic background maintenance (run every 30m and on window focus) so long-running desktop
+   * sessions renew tokens proactively before expiry and detect expired cookies promptly.
+   */
+  async runBackgroundMaintenance(
+    operation: OperationContext,
+    trigger: 'timer' | 'focus' | 'poll' = 'timer',
+  ): Promise<void> {
+    await this.ensureLoaded()
+    const current = await this.ctx.accounts.current(ACCOUNT_ID).catch(() => null)
+    if (!current || current.expired || !current.connectionId) return
+
+    const [netGrant, credGrant] = await Promise.all([
+      this.ctx.permissions.query({ key: 'tx.network' }),
+      this.ctx.permissions.query({ key: 'tx.credential' }),
+    ])
+    if (netGrant.status !== 'granted' || credGrant.status !== 'granted') return
+
+    const session = this.sessionsByConnection.get(current.connectionId) || null
+    if (!session || session.authExpired) return
+    const credential = await this.ctx.credentials.get(current.connectionId).catch(() => null)
+
+    if (this.shouldProactivelyRefresh(session)) {
+      try {
+        await this.refreshSession(session, operation, `background-${trigger}`)
+        return
+      } catch (err) {
+        if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+          await this.handleIrrecoverableAuthExpiry(session, credential, {
+            reason: `后台续期失败 (${trigger}): ${err.message}`,
+            upstreamCode: err.upstreamCode,
+          })
+        } else {
+          this.lastTransientRefreshFailAt.set(current.connectionId, Date.now())
+        }
+        return
+      }
+    }
+
+    // Re-verify liveness at most once every 15 minutes in background
+    if (session.lastVerifiedAt && Date.now() - session.lastVerifiedAt < 15 * 60_000) {
+      return
+    }
+
+    try {
+      await this.verifySessionAlive(session, credential, operation, {
+        silentPermission: true,
+        timeoutMs: 5000,
+      })
+    } catch (err) {
+      if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+        if (session.refreshKey) {
+          try {
+            await this.refreshSession(session, operation, `background-verify-${trigger}`)
+            return
+          } catch (refreshErr) {
+            if (!(refreshErr instanceof QqApiError && refreshErr.code === 'AUTH_EXPIRED')) {
+              return
+            }
+          }
+        }
+        await this.handleIrrecoverableAuthExpiry(session, credential, {
+          reason: `后台巡检发现登录态已失效 (${trigger})`,
+          upstreamCode: err.upstreamCode,
+        })
+      }
     }
   }
 
@@ -487,36 +1078,69 @@ export class QqAuthManager {
     operation: OperationContext,
   ): Promise<{ valid: boolean }> {
     await this.ensureLoaded()
+    const [netGrant, credGrant] = await Promise.all([
+      this.ctx.permissions.query({ key: 'tx.network' }),
+      this.ctx.permissions.query({ key: 'tx.credential' }),
+    ])
+    if (netGrant.status !== 'granted' || credGrant.status !== 'granted') {
+      this.ctx.log?.debug?.('[auth] 启动校验跳过：网络或账号凭据权限尚未授予，保留登录态', {
+        connectionId,
+        netStatus: netGrant.status,
+        credStatus: credGrant.status,
+      })
+      return { valid: true }
+    }
+
     const session = this.sessionsByConnection.get(connectionId) || null
     try {
-      await this.client.rpc(
-        {
-          module: 'VipLogin.VipLoginInter',
-          method: 'vip_login_base',
-          param: {},
-        },
-        {
-          platform: 'web',
-          session,
-          credential,
-          operation,
-          timeoutMs: 4500,
-        },
-      )
+      if (session && this.shouldProactivelyRefresh(session)) {
+        await this.refreshSession(session, operation, 'validate-proactive')
+        return { valid: true }
+      }
+      await this.verifySessionAlive(session, credential, operation, {
+        silentPermission: true,
+        timeoutMs: 4200,
+      })
+      this.ctx.log?.info?.('[auth] QQ音乐账号启动校验通过', {
+        connectionId,
+        uin: session?.uin || '',
+      })
       return { valid: true }
     } catch (error) {
       if (error instanceof QqApiError && error.code === 'AUTH_EXPIRED') {
         if (session?.refreshKey) {
           try {
-            await this.refreshSession(session, operation)
+            await this.refreshSession(session, operation, 'validate-reactive')
             return { valid: true }
-          } catch {
-            return { valid: false }
+          } catch (refreshErr) {
+            if (!(refreshErr instanceof QqApiError && refreshErr.code === 'AUTH_EXPIRED')) {
+              this.ctx.log?.warn?.('[auth] 启动校验续期遇瞬时网络异常，保留登录态稍后重试', {
+                connectionId,
+                uin: session.uin,
+                message: refreshErr instanceof Error ? refreshErr.message : String(refreshErr),
+              })
+              return { valid: true }
+            }
+            await this.handleIrrecoverableAuthExpiry(session, credential, {
+              reason: '启动校验发现登录及续期令牌均已过期',
+              upstreamCode: refreshErr.upstreamCode,
+            })
+            // Keep host connection alive momentarily if standalone relogin modal opens;
+            // `index.ts` reports expired to host if modal cannot open or user dismisses it.
+            return { valid: true }
           }
         }
-        return { valid: false }
+        await this.handleIrrecoverableAuthExpiry(session, credential, {
+          reason: '启动校验发现登录凭据已过期且无 refresh_key',
+          upstreamCode: error.upstreamCode,
+        })
+        return { valid: true }
       }
-      // Non-destructive on transient network / timeout errors
+      this.ctx.log?.warn?.('[auth] 启动校验遇瞬时网络或超时异常，无损保留登录态', {
+        connectionId,
+        uin: session?.uin || '',
+        message: error instanceof Error ? error.message : String(error),
+      })
       return { valid: true }
     }
   }
@@ -528,7 +1152,11 @@ export class QqAuthManager {
   ): Promise<void> {
     await this.ensureLoaded()
     const session = this.sessionsByConnection.get(connectionId)
-    if (session?.musickey) {
+    this.ctx.log?.info?.('[auth] 正在退出 QQ音乐账号连接', {
+      connectionId,
+      uin: session?.uin || '',
+    })
+    if (session?.musickey && !session.authExpired) {
       await this.client
         .rpc(
           {
@@ -542,11 +1170,14 @@ export class QqAuthManager {
             credential,
             operation,
             timeoutMs: 4000,
+            silentPermissionToast: true,
+            skipPermissionPrompt: true,
           },
         )
         .catch(() => null)
     }
     this.sessionsByConnection.delete(connectionId)
+    this.lastTransientRefreshFailAt.delete(connectionId)
     if (session?.uin) {
       const byUin = this.sessionsByUin.get(session.uin)
       if (byUin?.connectionId === connectionId) {
@@ -559,6 +1190,7 @@ export class QqAuthManager {
   // ==================== QQ ptlogin2 QR Login ====================
 
   async createQqQrChallenge(operation: OperationContext): Promise<QqQrChallenge> {
+    this.ctx.log?.info?.('[auth:qr] 正在请求 QQ 扫码登录二维码')
     const resp = await this.client.rawRequest({
       url: 'https://ssl.ptlogin2.qq.com/ptqrshow',
       query: {
@@ -584,16 +1216,19 @@ export class QqAuthManager {
     const cookies = parseSetCookieHeader(resp.headers?.['set-cookie'])
     const qrsig = cookies.qrsig
     if (!qrsig) {
+      this.ctx.log?.error?.('[auth:qr] QQ 二维码响应缺少 qrsig')
       throw new QqApiError('NETWORK_ERROR', '获取 QQ 登录二维码签名 (qrsig) 失败')
     }
 
     const bytes = toUint8Bytes(resp.body)
     if (bytes.byteLength < 33) {
+      this.ctx.log?.error?.('[auth:qr] QQ 二维码图片字节长度异常', { byteLength: bytes.byteLength })
       throw new QqApiError('NETWORK_ERROR', '获取 QQ 登录二维码图片失败')
     }
 
     const qrImage = `data:image/png;base64,${bytesToBase64(bytes)}`
     const now = Date.now()
+    this.ctx.log?.info?.('[auth:qr] QQ 扫码二维码生成成功', { byteLength: bytes.byteLength })
     return {
       channel: 'qq',
       qrImage,
@@ -655,9 +1290,13 @@ export class QqAuthManager {
 
     if (code === '66') return { status: 'waiting' }
     if (code === '67') return { status: 'scanned' }
-    if (code === '65' || code === '68') return { status: 'expired' }
+    if (code === '65' || code === '68') {
+      this.ctx.log?.info?.('[auth:qr] QQ 二维码已过期或被取消', { ptuiCode: code })
+      return { status: 'expired' }
+    }
     if (code !== '0' || !checkSigRawUrl) return { status: 'waiting' }
 
+    this.ctx.log?.info?.('[auth:qr] QQ 扫码已确认，正在换取 OAuth 授权码与 QQ音乐凭据')
     const checkUrl = new URL(checkSigRawUrl)
     checkUrl.searchParams.set('nodirect', '1')
     const checkResp = await this.client.rawRequest({
@@ -676,6 +1315,7 @@ export class QqAuthManager {
     }
     const pSkey = sigCookies.p_skey
     if (!pSkey) {
+      this.ctx.log?.error?.('[auth:qr] QQ check_sig 未返回 p_skey')
       throw new QqApiError('AUTH_REQUIRED', 'QQ 扫码授权未返回 p_skey，请重新扫码')
     }
 
@@ -723,6 +1363,7 @@ export class QqAuthManager {
       authCode = /[?&]code=([A-Za-z0-9_-]+)/.exec(authResp.body)?.[1] || ''
     }
     if (!authCode) {
+      this.ctx.log?.error?.('[auth:qr] QQ graph.qq.com authorize 未返回 code')
       throw new QqApiError('AUTH_REQUIRED', 'QQ OAuth 授权码换取失败，请重试')
     }
 
@@ -739,6 +1380,12 @@ export class QqAuthManager {
     )
 
     const session = this.sessionFromLoginServer(loginData, 2)
+    this.ctx.log?.info?.('[auth:qr] QQ 扫码换取 QQ音乐会话成功', {
+      uin: session.uin,
+      hasRefreshKey: Boolean(session.refreshKey),
+      keyExpiresIn: session.keyExpiresIn,
+      needRefreshKeyIn: session.needRefreshKeyIn || 0,
+    })
     const cookieString = this.stageLoginSession(session)
     return { status: 'done', session, cookieString }
   }
@@ -746,6 +1393,7 @@ export class QqAuthManager {
   // ==================== WeChat QR Login ====================
 
   async createWxQrChallenge(operation: OperationContext): Promise<WxQrChallenge> {
+    this.ctx.log?.info?.('[auth:qr] 正在请求微信扫码登录二维码')
     const html = await this.client.getText('https://open.weixin.qq.com/connect/qrconnect', {
       query: {
         appid: 'wx48db31d50e334801',
@@ -765,6 +1413,7 @@ export class QqAuthManager {
       /uuid="([A-Za-z0-9_-]+)"/.exec(html)?.[1] ||
       /\/connect\/qrcode\/([A-Za-z0-9_-]+)/.exec(html)?.[1]
     if (!uuid) {
+      this.ctx.log?.error?.('[auth:qr] 微信登录页未解析出二维码 UUID')
       throw new QqApiError('NETWORK_ERROR', '获取微信登录二维码 UUID 失败')
     }
 
@@ -780,6 +1429,7 @@ export class QqAuthManager {
 
     const bytes = toUint8Bytes(imgResp.body)
     if (bytes.byteLength < 32) {
+      this.ctx.log?.error?.('[auth:qr] 微信二维码图片字节长度异常', { byteLength: bytes.byteLength })
       throw new QqApiError('NETWORK_ERROR', '获取微信二维码图片数据失败')
     }
 
@@ -787,6 +1437,7 @@ export class QqAuthManager {
     const mime = isPng ? 'image/png' : 'image/jpeg'
     const qrImage = `data:${mime};base64,${bytesToBase64(bytes)}`
     const now = Date.now()
+    this.ctx.log?.info?.('[auth:qr] 微信扫码二维码生成成功', { byteLength: bytes.byteLength })
     return {
       channel: 'wx',
       uuid,
@@ -829,9 +1480,13 @@ export class QqAuthManager {
 
     if (errCode === 408 || errCode === 0) return { status: 'waiting' }
     if (errCode === 404) return { status: 'scanned' }
-    if (errCode === 402 || errCode === 403) return { status: 'expired' }
+    if (errCode === 402 || errCode === 403) {
+      this.ctx.log?.info?.('[auth:qr] 微信二维码已过期或被取消', { wxErrCode: errCode })
+      return { status: 'expired' }
+    }
     if (errCode !== 405 || !wxCode) return { status: 'waiting' }
 
+    this.ctx.log?.info?.('[auth:qr] 微信扫码已确认，正在换取 QQ音乐登录凭据')
     const loginData = await this.client.rpc<any>(
       {
         module: 'music.login.LoginServer',
@@ -848,6 +1503,12 @@ export class QqAuthManager {
     )
 
     const session = this.sessionFromLoginServer(loginData, 1)
+    this.ctx.log?.info?.('[auth:qr] 微信扫码换取 QQ音乐会话成功', {
+      uin: session.uin,
+      hasRefreshKey: Boolean(session.refreshKey),
+      keyExpiresIn: session.keyExpiresIn,
+      needRefreshKeyIn: session.needRefreshKeyIn || 0,
+    })
     const cookieString = this.stageLoginSession(session)
     return { status: 'done', session, cookieString }
   }
@@ -858,6 +1519,10 @@ export class QqAuthManager {
       .trim()
     const musickey = String(data?.musickey || data?.musicKey || '').trim()
     if (!uin || !musickey) {
+      this.ctx.log?.error?.('[auth] LoginServer 未返回有效 uin 或 musickey', {
+        hasUin: Boolean(uin),
+        hasMusickey: Boolean(musickey),
+      })
       throw new QqApiError('AUTH_REQUIRED', 'QQ音乐登录服务未返回有效凭据')
     }
     const loginType: 1 | 2 =
@@ -873,10 +1538,14 @@ export class QqAuthManager {
       accessToken: data?.access_token ? String(data.access_token) : undefined,
       openid: data?.openid ? String(data.openid) : undefined,
       unionid: data?.unionid ? String(data.unionid) : undefined,
+      expiredAt: Number(data?.expired_at) || undefined,
+      needRefreshKeyIn: Number(data?.needRefreshKeyIn) || undefined,
       musickeyCreateTime: Number(data?.musickeyCreateTime) || Math.floor(Date.now() / 1000),
       keyExpiresIn: Number(data?.keyExpiresIn) || 259200,
       nickname: data?.nick ? decodeHtmlEntities(String(data.nick)) : undefined,
       avatarUrl: data?.logo ? ensureHttpsUrl(data.logo) : undefined,
+      authExpired: false,
+      lastVerifiedAt: Date.now(),
       updatedAt: Date.now(),
     }
   }

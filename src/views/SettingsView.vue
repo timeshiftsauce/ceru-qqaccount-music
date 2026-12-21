@@ -10,6 +10,9 @@ const theme = useView().theme
 const state = useViewState<SettingsViewState & JsonObject>()
 const loadSettings = useAction('settings.state')
 const updateSettings = useAction<Partial<PluginRuntimeSettings>>('hub.updateSettings')
+const toastAction = useAction<{ level?: 'info' | 'success' | 'warning' | 'error'; message: string }>(
+  'ui.toast',
+)
 
 const saving = ref(false)
 
@@ -18,6 +21,11 @@ async function handleToggle(patch: Partial<PluginRuntimeSettings>) {
   saving.value = true
   try {
     await updateSettings(patch)
+  } catch (err) {
+    const msg = (err instanceof Error ? err.message : String(err || '')).trim()
+    if (msg && !/^未开启「.+?」权限/.test(msg)) {
+      void toastAction({ level: 'error', message: msg }).catch(() => {})
+    }
   } finally {
     saving.value = false
   }

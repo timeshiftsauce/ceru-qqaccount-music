@@ -15,6 +15,17 @@ function asArray<T = any>(val: unknown): T[] {
   return Array.isArray(val) ? (val as T[]) : []
 }
 
+function rethrowCriticalAuthError(err: unknown): void {
+  if (
+    err instanceof QqApiError &&
+    (err.code === 'AUTH_EXPIRED' ||
+      err.code === 'AUTH_REQUIRED' ||
+      err.code === 'PERMISSION_DENIED')
+  ) {
+    throw err
+  }
+}
+
 export class QqLibraryApi {
   constructor(
     private readonly client: QqMusicClient,
@@ -37,6 +48,8 @@ export class QqLibraryApi {
     operation: OperationContext,
   ): Promise<QqPlaylistSummary[]> {
     const session = this.requireAuth(auth)
+    let ownedErr: unknown = null
+    let favErr: unknown = null
 
     const [ownedResp, favResp] = await Promise.all([
       this.client
@@ -53,9 +66,15 @@ export class QqLibraryApi {
             session,
             credential: auth.credential,
             operation,
+            permissionContext: '读取 QQ音乐个人歌单',
           },
         )
-        .catch(() => null),
+        .catch((err) => {
+          operation.signal.throwIfAborted()
+          rethrowCriticalAuthError(err)
+          ownedErr = err
+          return null
+        }),
       this.client
         .rpc<any>(
           {
@@ -73,10 +92,20 @@ export class QqLibraryApi {
             session,
             credential: auth.credential,
             operation,
+            permissionContext: '读取 QQ音乐收藏歌单',
           },
         )
-        .catch(() => null),
+        .catch((err) => {
+          operation.signal.throwIfAborted()
+          rethrowCriticalAuthError(err)
+          favErr = err
+          return null
+        }),
     ])
+
+    if (!ownedResp && !favResp && (ownedErr || favErr)) {
+      throw (ownedErr || favErr) as Error
+    }
 
     const favoritesEntry: QqPlaylistSummary[] = []
     const createdList: QqPlaylistSummary[] = []

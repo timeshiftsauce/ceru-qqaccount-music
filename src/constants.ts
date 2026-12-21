@@ -16,6 +16,18 @@ export const PERMISSION_KEYS = {
   LIBRARY_INTERCEPT: 'tx.library.intercept',
 } as const
 
+export const PERMISSION_LABELS: Record<string, string> = {
+  [PERMISSION_KEYS.NETWORK]: '网络访问',
+  [PERMISSION_KEYS.CREDENTIAL]: '账号凭据',
+  [PERMISSION_KEYS.STREAM]: '高解析加密音频流实时解密',
+  [PERMISSION_KEYS.PLAYER_CONTROL]: '播放控制与队列更新',
+  [PERMISSION_KEYS.PLAYER_READ]: '读取播放状态与听歌打卡',
+  [PERMISSION_KEYS.LIBRARY_READ]: '读取本地歌单与收藏',
+  [PERMISSION_KEYS.LIBRARY_WRITE]: '写入或同步本地歌单与收藏',
+  [PERMISSION_KEYS.LIBRARY_DELETE]: '清理本地歌单过期曲目',
+  [PERMISSION_KEYS.LIBRARY_INTERCEPT]: '拦截红心操作同步至 QQ音乐',
+}
+
 export const QUALITIES = [
   '128k',
   '192k',

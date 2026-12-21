@@ -97,6 +97,7 @@ function formatDuration(ms: number): string {
   border-radius: 10px;
   cursor: pointer;
   min-width: 0;
+  max-width: 100%;
   transition:
     background-color 160ms var(--am-spring),
     transform 120ms var(--am-spring);
@@ -191,6 +192,7 @@ function formatDuration(ms: number): string {
 .am-track-body {
   flex: 1;
   min-width: 0;
+  contain: inline-size;
 }
 
 .am-track-title-line {

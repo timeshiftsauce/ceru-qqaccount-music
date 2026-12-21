@@ -35,6 +35,9 @@ const MAX_SYNC_PAGES = 50 // Up to 5,000 tracks per sync batch
 export class QqSyncService {
   private activeFavoritesSync: Promise<FavoritesSyncResult> | null = null
   private likeSerialQueue: Promise<void> = Promise.resolve()
+  private suppressHeartHookUntil = 0
+  private readonly recentMirroredMids = new Map<string, number>()
+  private lastHeartErrorToastAt = 0
 
   constructor(
     private readonly ctx: PluginContext,
@@ -45,6 +48,29 @@ export class QqSyncService {
     private readonly libraryApi: QqLibraryApi,
   ) {}
 
+  isHeartEchoSuppressed(songMid: string): boolean {
+    const now = Date.now()
+    if (now < this.suppressHeartHookUntil) return true
+    const exp = this.recentMirroredMids.get(songMid)
+    if (exp && now < exp) return true
+    if (exp) this.recentMirroredMids.delete(songMid)
+    return false
+  }
+
+  private markMirroredMids(mids: string[]): void {
+    const exp = Date.now() + 12_000
+    this.suppressHeartHookUntil = Math.max(this.suppressHeartHookUntil, Date.now() + 6_000)
+    for (const mid of mids) {
+      if (mid) this.recentMirroredMids.set(mid, exp)
+    }
+    if (this.recentMirroredMids.size > 4000) {
+      const now = Date.now()
+      for (const [k, v] of this.recentMirroredMids) {
+        if (v <= now) this.recentMirroredMids.delete(k)
+      }
+    }
+  }
+
   /**
    * Queues a serialized heart/like write to QQ Music `"我喜欢"` (`dirId = 201`) triggered by `track.like` hook.
    */
@@ -54,13 +80,19 @@ export class QqSyncService {
     liked: boolean,
     operation: OperationContext,
   ): Promise<void> {
+    if (this.isHeartEchoSuppressed(songMid)) {
+      this.ctx.log?.debug?.('[sync] 忽略本地收藏镜像期间回弹的红心事件', { songMid, liked })
+      return this.likeSerialQueue
+    }
     this.likeSerialQueue = this.likeSerialQueue
       .then(async () => {
+        if (this.isHeartEchoSuppressed(songMid)) return
         const current = await this.ctx.accounts.current('tx')
         if (!current || current.expired) return
         await this.auth.withAuthRetry(operation, true, (authCtx) =>
           this.libraryApi.setTrackLiked(songMid, rawData, liked, authCtx, operation),
         )
+        this.ctx.log?.info?.('[sync] 红心状态已同步到 QQ音乐「我喜欢」', { songMid, liked })
         void this.ctx.ui
           .toast({
             level: 'success',
@@ -69,9 +101,25 @@ export class QqSyncService {
           .catch(() => {})
       })
       .catch((error) => {
-        this.ctx.log.warn('同步红心状态到 QQ音乐失败', {
-          message: error instanceof Error ? error.message : String(error),
+        const msg = error instanceof Error ? error.message : String(error)
+        this.ctx.log.warn('[sync] 同步红心状态到 QQ音乐失败', {
+          songMid,
+          liked,
+          code: error instanceof QqApiError ? error.code : 'UNKNOWN',
+          message: msg,
         })
+        const isPermDenied = error instanceof QqApiError && error.code === 'PERMISSION_DENIED'
+        const isAuthExpired = error instanceof QqApiError && error.code === 'AUTH_EXPIRED'
+        const now = Date.now()
+        if (!isPermDenied && !isAuthExpired && now - this.lastHeartErrorToastAt >= 8_000) {
+          this.lastHeartErrorToastAt = now
+          void this.ctx.ui
+            .toast({
+              level: 'warning',
+              message: `同步红心到 QQ音乐失败：${msg}`,
+            })
+            .catch(() => {})
+        }
       })
     return this.likeSerialQueue
   }
@@ -138,8 +186,14 @@ export class QqSyncService {
     if (this.activeFavoritesSync) return this.activeFavoritesSync
 
     const task = (async (): Promise<FavoritesSyncResult> => {
-      await this.client.ensurePermission(PERMISSION_KEYS.LIBRARY_READ, operation, true)
-      await this.client.ensurePermission(PERMISSION_KEYS.LIBRARY_WRITE, operation, true)
+      await this.client.ensurePermission(PERMISSION_KEYS.LIBRARY_READ, operation, {
+        notifyOnDenied: true,
+        contextLabel: '读取本地收藏列表',
+      })
+      await this.client.ensurePermission(PERMISSION_KEYS.LIBRARY_WRITE, operation, {
+        notifyOnDenied: true,
+        contextLabel: '写入本地收藏列表',
+      })
 
       const remote = await this.fetchAllQqPlaylistTracks('dir:201', operation)
       const remoteIds = new Set(remote.tracks.map((t) => t.ref.id))
@@ -178,6 +232,7 @@ export class QqSyncService {
 
         let addedToLocal = 0
         if (toAdd.length > 0) {
+          this.markMirroredMids(toAdd.map((t) => t.ref.id))
           for (let i = 0; i < toAdd.length; i += 200) {
             await this.ctx.favorites.add(toAdd.slice(i, i + 200), writeCall)
           }
@@ -187,12 +242,19 @@ export class QqSyncService {
         let removedFromLocal = 0
         const skippedRemoval = !!options.removeStale && stale.length > 0 && !remote.complete
         if (options.removeStale && stale.length > 0 && remote.complete) {
+          this.markMirroredMids(stale.map((t) => t.ref.id))
           for (let i = 0; i < stale.length; i += 200) {
             await this.ctx.favorites.remove(stale.slice(i, i + 200), writeCall)
           }
           removedFromLocal = stale.length
         }
 
+        this.ctx.log?.info?.('[sync] QQ音乐「我喜欢」已同步至本地收藏', {
+          remoteTotal: remote.tracks.length,
+          addedToLocal,
+          removedFromLocal,
+          complete: remote.complete,
+        })
         return {
           remoteTotal: remote.tracks.length,
           addedToLocal,

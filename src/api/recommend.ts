@@ -3,7 +3,7 @@ import { QQ_REFERER } from '../constants.js'
 import { decodeHtmlEntities } from '../crypto/hash.js'
 import type { NormalizedTrackInfo } from '../types.js'
 import type { AuthCallContext, QqCatalogApi } from './catalog.js'
-import type { QqMusicClient } from './client.js'
+import { QqApiError, type QqMusicClient } from './client.js'
 import {
   normalizeQqPlaylist,
   normalizeQqSong,
@@ -25,6 +25,16 @@ export interface DiscoverBundle {
 
 function asArray<T = any>(val: unknown): T[] {
   return Array.isArray(val) ? (val as T[]) : []
+}
+
+function rethrowAuthFailureIfSignedIn(err: unknown, signedIn: boolean): void {
+  if (
+    signedIn &&
+    err instanceof QqApiError &&
+    (err.code === 'AUTH_EXPIRED' || err.code === 'PERMISSION_DENIED')
+  ) {
+    throw err
+  }
 }
 
 export class QqRecommendService {
@@ -57,13 +67,30 @@ export class QqRecommendService {
 
     const signedIn = !!auth.session?.musickey
     const [dailyTracks, radarResult, recommendedPlaylists, newTracks] = await Promise.all([
-      signedIn ? this.fetchDaily30Tracks(auth, operation).catch(() => []) : Promise.resolve([]),
-      this.fetchRadarTracks(auth, operation, false).catch(() => ({
-        title: '听歌雷达 · 猜你喜欢',
-        tracks: [] as MusicTrack[],
-      })),
-      this.fetchRecommendedPlaylists(auth, operation).catch(() => []),
-      this.fetchNewSongs(operation).catch(() => []),
+      signedIn
+        ? this.fetchDaily30Tracks(auth, operation).catch((err) => {
+            operation.signal.throwIfAborted()
+            rethrowAuthFailureIfSignedIn(err, signedIn)
+            return []
+          })
+        : Promise.resolve([]),
+      this.fetchRadarTracks(auth, operation, false).catch((err) => {
+        operation.signal.throwIfAborted()
+        rethrowAuthFailureIfSignedIn(err, signedIn)
+        return {
+          title: '听歌雷达 · 猜你喜欢',
+          tracks: [] as MusicTrack[],
+        }
+      }),
+      this.fetchRecommendedPlaylists(auth, operation).catch((err) => {
+        operation.signal.throwIfAborted()
+        rethrowAuthFailureIfSignedIn(err, signedIn)
+        return []
+      }),
+      this.fetchNewSongs(operation).catch((err) => {
+        operation.signal.throwIfAborted()
+        return []
+      }),
     ])
 
     const bundle: DiscoverBundle = {
@@ -76,6 +103,15 @@ export class QqRecommendService {
       newTracks,
       updatedAt: Date.now(),
     }
+
+    this.client.log('debug', '[recommend] QQ音乐首页推荐数据加载完成', {
+      signedIn,
+      uin: uinKey,
+      dailyCount: dailyTracks.length,
+      radarCount: radarResult.tracks.length,
+      playlistCount: recommendedPlaylists.length,
+      newTrackCount: newTracks.length,
+    })
 
     this.cachedBundle = {
       cacheKey: uinKey,

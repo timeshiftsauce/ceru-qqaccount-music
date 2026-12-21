@@ -81,6 +81,7 @@ export interface QqListeningReportState {
 export interface QqSessionRecord {
   connectionId?: string
   credentialId?: string
+  boundPlatformId?: string
   uin: string
   encryptUin: string
   musickey: string
@@ -90,13 +91,18 @@ export interface QqSessionRecord {
   accessToken?: string
   openid?: string
   unionid?: string
+  expiredAt?: number // OAuth expired_at seconds from LoginServer
+  needRefreshKeyIn?: number // proactive renewal interval seconds from LoginServer
   musickeyCreateTime: number // unix seconds
   keyExpiresIn: number // seconds
   nickname?: string
   avatarUrl?: string
   vipLevel?: 'FREE' | 'VIP' | 'SVIP'
   vipExpireAt?: number
-  cookieOverridden?: boolean // true after in-place refresh_key renewal
+  cookieOverridden?: boolean // true after in-place refresh_key renewal or standalone relogin
+  authExpired?: boolean // true when both musickey and refresh_key failed and awaiting user re-login
+  lastVerifiedAt?: number
+  lastRefreshAt?: number
   updatedAt: number
 }
 
@@ -201,6 +207,7 @@ export interface LoginModalCustomState {
   status: 'loading' | 'waiting' | 'scanned' | 'expired' | 'confirmed' | 'error'
   message: string
   expiresAt: number
+  reason?: string
 }
 
 export interface HubSerializedTrack {
@@ -220,6 +227,8 @@ export interface HubSerializedTrack {
 
 export interface HubViewState {
   signedIn: boolean
+  authExpired?: boolean
+  authExpiredAccountName?: string
   account?: {
     uin: string
     nickname: string
@@ -294,6 +303,8 @@ export interface DiscoverSerializedPlaylist {
 export interface DiscoverViewState {
   loaded: boolean
   signedIn: boolean
+  authExpired?: boolean
+  authExpiredAccountName?: string
   nickname?: string
   vipLevel?: 'FREE' | 'VIP' | 'SVIP'
   radio: RadioSnapshot

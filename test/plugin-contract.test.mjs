@@ -190,7 +190,7 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
   const artifact = readArtifact(code)
   const manifest = artifact.header.manifest
   const storageMap = new Map(options.initialStorage || [])
-  const vaultMap = new Map()
+  const vaultMap = new Map(options.initialVault || [])
   let activeAccountConnection = options.initialAccountConnection ?? null
   let queueItems = []
   let queueCurrentIndex = -1
@@ -198,6 +198,11 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
   let currentPlayingTrack = null
   const favoritesMap = new Map()
   const viewStates = new Map()
+  const toasts = []
+  const openedPages = []
+  const closedPages = []
+  const reportedExpired = []
+  const logs = []
 
   const services = Object.create(null)
   for (const method of Object.keys(CONTRACT)) {
@@ -240,9 +245,16 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
   services['permissions.getGranted'] = async () =>
     (manifest.uses?.permissions ?? []).map((p) => p.key)
   services['accounts.current'] = async () => activeAccountConnection
-  services['accounts.reportExpired'] = async () => null
+  services['accounts.reportExpired'] = async (data) => {
+    reportedExpired.push(structuredClone(data))
+    if (activeAccountConnection && activeAccountConnection.connectionId === data?.connectionId) {
+      activeAccountConnection = { ...activeAccountConnection, expired: true }
+    }
+    return true
+  }
   services['credentials.get'] = async (data) => {
-    const id = data?.credential?.id
+    const id =
+      typeof data === 'string' ? data : (data?.connectionId ?? data?.credential?.id)
     return id && vaultMap.has(id) ? structuredClone(vaultMap.get(id)) : null
   }
   services['hooks.register'] = async () => null
@@ -254,13 +266,23 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
     return null
   }
   let lastNavigationRequest = null
-  services['ui.pages.open'] = async () => null
-  services['ui.pages.close'] = async () => null
+  services['ui.pages.open'] = async (data) => {
+    openedPages.push(data?.args?.[0] ?? data?.pageId ?? data?.surfaceId)
+    return null
+  }
+  services['ui.pages.close'] = async (data) => {
+    closedPages.push(data?.args?.[0] ?? data?.pageId ?? data?.surfaceId)
+    return null
+  }
   services['ui.navigation.open'] = async (data) => {
     lastNavigationRequest = structuredClone(data)
     return null
   }
-  services['services.ui.toast'] = async () => null
+  services['services.ui.toast'] = async (data) => {
+    const payload = data?.args?.[0] ?? data
+    toasts.push(structuredClone(payload))
+    return null
+  }
   services['services.player.getState'] = async () => ({
     playing: !!currentPlayingTrack,
     positionMs: 12000,
@@ -346,10 +368,10 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
       }
     },
     log: {
-      debug: () => {},
-      info: () => {},
-      warn: () => {},
-      error: () => {},
+      debug: (msg, meta) => logs.push({ level: 'debug', msg, meta }),
+      info: (msg, meta) => logs.push({ level: 'info', msg, meta }),
+      warn: (msg, meta) => logs.push({ level: 'warn', msg, meta }),
+      error: (msg, meta) => logs.push({ level: 'error', msg, meta }),
     },
   })
   const dispatch = options.simulateElectronJsonIpc
@@ -366,6 +388,22 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
     host: {
       async activate(art, context) {
         sandbox = new NodePluginSandbox(dispatch, (type, data) => {
+          if (type === 'log') {
+            logs.push(data)
+            return
+          }
+          if (type === 'notify') {
+            toasts.push(structuredClone(data))
+            return
+          }
+          if (type === 'open-view') {
+            openedPages.push(data?.surfaceId)
+            return
+          }
+          if (type === 'close-view') {
+            closedPages.push(data?.surfaceId)
+            return
+          }
           if (type !== 'register') return
           if (data.kind === 'provider') {
             const impl = {}
@@ -422,6 +460,11 @@ async function createPluginHarness(code, customConfig = {}, options = {}) {
     storageMap,
     vaultMap,
     viewStates,
+    toasts,
+    openedPages,
+    closedPages,
+    reportedExpired,
+    logs,
     getLastNavigation: () => lastNavigationRequest,
     getQueue: () => queueItems,
     setAccountConnection: (conn) => {
@@ -452,6 +495,7 @@ test('1. Artifact & Manifest: strict tx provider/account IDs, Vue views, AI tool
   try {
     const snap = harness.core.snapshot()
     assert.equal(snap.manifest.id, 'ceru.qq-account')
+    assert.equal(snap.manifest.version, '1.0.6')
     assert.equal(snap.manifest.manifestVersion, 3)
 
     // Strict user requirement: platform/provider ID must be `tx`, NEVER `qq` or `QQMusic`
@@ -2219,6 +2263,511 @@ test('9. v1.0.2 UX actions: foreground hub.poll, 90s SWR playlist prefetch/detai
     await harness.dispose()
   }
 })
+
+test('10. v1.0.6 Regression: Proactive & Reactive Token Renewal, Irrecoverable Expiry Auto-Relogin Modal, Legacy Host boundPlatformId, Permission Toast & Native Toast UI', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+
+  // 10A. Verify source views have ZERO inline toast bars (`am-toast-bar` / `miniToast` / `localError`)
+  // and include ShadowRoot `contain: inline-size` + `IntersectionObserver` infinite scroll!
+  const [hubVue, discoverVue, loginVue, baseCss] = await Promise.all([
+    readFile(join(__dirname, '../src/views/MusicHubDrawer.vue'), 'utf8'),
+    readFile(join(__dirname, '../src/views/DiscoverRecommendView.vue'), 'utf8'),
+    readFile(join(__dirname, '../src/views/LoginModal.vue'), 'utf8'),
+    readFile(join(__dirname, '../src/styles/apple-shadcn.css'), 'utf8'),
+  ])
+  assert.doesNotMatch(hubVue, /am-toast-bar/, 'MusicHubDrawer must not use inline am-toast-bar')
+  assert.doesNotMatch(discoverVue, /miniToast/, 'DiscoverRecommendView must not use inline miniToast')
+  assert.doesNotMatch(loginVue, /localError/, 'LoginModal must not use inline localError')
+  assert.match(hubVue, /IntersectionObserver/, 'MusicHubDrawer must auto-load playlist tracks on scroll')
+  assert.match(baseCss, /contain:\s*inline-size/, 'ShadowRoot :host and .am-viewport must contain inline-size')
+  assert.match(code, /IntersectionObserver/)
+  assert.match(code, /checkAutoLoadMore/)
+
+  // 10B. Proactive 12h Token Renewal + Reactive Renewal on previously-swallowed `GetPlaylistByUin` `code=1000`
+  // + Irrecoverable `refresh_key` expiry -> auto-open `login` modal + warning toast + in-place standalone relogin recovery!
+  let loginRefreshCalls = 0
+  let forceRefreshFail = false
+  let playlistCallsWithKey = []
+
+  const staleSession = {
+    connectionId: 'conn-106-main',
+    credentialId: 'cred-106-main',
+    boundPlatformId: '20268888#conn-106',
+    uin: '20268888',
+    encryptUin: 'oK6kTestEuin',
+    musickey: 'Q_H_L_OLD_STALE_KEY',
+    refreshKey: 'RK_VALID_123',
+    refreshToken: 'RT_VALID_456',
+    openid: 'OPENID_789',
+    loginType: 2,
+    // 13 hours old (> 12h proactive refresh threshold!)
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 13 * 3600,
+    keyExpiresIn: 259200,
+    nickname: '澜音续期测试号',
+    vipLevel: 'SVIP',
+    cookieOverridden: false,
+    updatedAt: Date.now() - 13 * 3600 * 1000,
+  }
+
+  const harness = await createPluginHarness(
+    code,
+    {},
+    {
+      initialAccountConnection: { connectionId: 'conn-106-main', expired: false },
+      initialVault: [['conn-106-main', { kind: 'credential', id: 'cred-106-main' }]],
+      initialStorage: [['tx.sessions.v1', { list: [staleSession] }]],
+      httpHandler: async (req) => {
+        if (req.url === 'https://ssl.ptlogin2.qq.com/ptqrshow') {
+          return {
+            status: 200,
+            headers: { 'set-cookie': 'qrsig=MOCK_QRSIG_106; Path=/;' },
+            body: new Uint8Array(64).fill(1).buffer,
+          }
+        }
+        if (req.url.includes('u.y.qq.com/cgi-bin/music')) {
+          const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+          const mod = parsed?.req_0?.module
+          const method = parsed?.req_0?.method
+          const cookieHdr = String(req.headers?.Cookie || '')
+
+          if (mod === 'music.login.LoginServer' && method === 'Login') {
+            loginRefreshCalls++
+            assert.equal(req.credential, undefined, 'Token renewal must NOT attach stale Vault credential')
+            assert.equal(typeof parsed?.comm?.ct, 'number', 'Android comm.ct must be numeric')
+            assert.equal(typeof parsed?.comm?.tmeLoginType, 'number', 'comm.tmeLoginType must be numeric')
+            if (forceRefreshFail) {
+              return {
+                status: 200,
+                headers: {},
+                body: { code: 0, req_0: { code: 20277, data: {} } },
+              }
+            }
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    str_musicid: '20268888',
+                    musickey: `Q_H_L_REFRESHED_KEY_${loginRefreshCalls}`,
+                    refresh_key: `RK_ROTATED_${loginRefreshCalls}`,
+                    keyExpiresIn: 259200,
+                    needRefreshKeyIn: 43200,
+                    musickeyCreateTime: Math.floor(Date.now() / 1000),
+                  },
+                },
+              },
+            }
+          }
+
+          if (mod === 'music.musicasset.PlaylistBaseRead' && method === 'GetPlaylistByUin') {
+            playlistCallsWithKey.push(cookieHdr)
+            if (cookieHdr.includes('Q_H_L_FORCE_REACTIVE_EXPIRE')) {
+              return {
+                status: 200,
+                headers: {},
+                body: { code: 0, req_0: { code: 1000, data: {} } },
+              }
+            }
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    v_playlist: [
+                      { dirId: 201, tid: 9001, dirName: '我喜欢', songNum: 18 },
+                      { dirId: 12, tid: 9002, dirName: '深夜歌单', songNum: 9 },
+                    ],
+                  },
+                },
+              },
+            }
+          }
+
+          if (mod === 'music.musicasset.PlaylistFavRead' && method === 'CgiGetPlaylistFavInfo') {
+            return {
+              status: 200,
+              headers: {},
+              body: { code: 0, req_0: { code: 0, data: { v_list: [] } } },
+            }
+          }
+
+          if (mod === 'VipLogin.VipLoginInter' && method === 'vip_login_base') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    identity: { login: 1, vip: 1, HugeVip: 1, uin: 20268888 },
+                    userinfo: { uin: 20268888, vip: 1 },
+                  },
+                },
+              },
+            }
+          }
+
+          if (mod === 'music.UserInfo.userInfoServer' && method === 'GetUserBaseInfo') {
+            return {
+              status: 200,
+              headers: {},
+              body: {
+                code: 0,
+                req_0: {
+                  code: 0,
+                  data: {
+                    map_userinfo: {
+                      20268888: { nick: '原地重登恢复号', encrypt_uin: 'oK6kRecovered' },
+                    },
+                  },
+                },
+              },
+            }
+          }
+
+          // Fallback empty 0 response for auxiliary recommend calls
+          return {
+            status: 200,
+            headers: {},
+            body: { code: 0, req_0: { code: 0, data: {} } },
+          }
+        }
+        return null
+      },
+    },
+  )
+
+  try {
+    // 1. Trigger `hub.state` -> 13h-old token must proactively renew via `LoginServer.Login` BEFORE calling `GetPlaylistByUin`!
+    const hubAfterProactive = await harness.core.invokeAction('hub.state', { activeTab: 'library', force: true })
+    assert.equal(loginRefreshCalls, 1, '13h-old token must proactively refresh before API call')
+    assert.equal(hubAfterProactive.signedIn, true)
+    assert.equal(hubAfterProactive.qqPlaylists.length, 2)
+    assert.match(playlistCallsWithKey[0], /qm_keyst=Q_H_L_REFRESHED_KEY_1/)
+
+    // Verify structured logs were emitted and never leak `musickey` or `refreshKey`
+    const serializedLogs = JSON.stringify(harness.logs)
+    assert.match(serializedLogs, /QQ音乐令牌自动续期成功/)
+    assert.doesNotMatch(serializedLogs, /Q_H_L_REFRESHED_KEY_1/)
+    assert.doesNotMatch(serializedLogs, /RK_ROTATED_1/)
+  } finally {
+    await harness.dispose()
+  }
+
+  // Dedicated harness for Reactive Renewal -> Irrecoverable Expiry Auto-Relogin Modal -> In-place Cookie Recovery
+  let reactiveRefreshCount = 0
+  let rejectRefresh = false
+  const freshButRevokedSession = {
+    ...staleSession,
+    musickey: 'Q_H_L_REVOKED_ON_SERVER',
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 60, // fresh timestamp so only reactive path triggers
+  }
+
+  const reactiveHttpHandler = async (req) => {
+    if (req.url === 'https://ssl.ptlogin2.qq.com/ptqrshow') {
+      return {
+        status: 200,
+        headers: { 'set-cookie': 'qrsig=MOCK_QRSIG_RELOGIN; Path=/;' },
+        body: new Uint8Array(64).fill(2).buffer,
+      }
+    }
+    if (req.url.includes('u.y.qq.com/cgi-bin/music')) {
+      const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+      const cookieHdr = String(req.headers?.Cookie || '')
+      const out = { code: 0 }
+
+      for (const [reqKey, item] of Object.entries(parsed || {})) {
+        if (!reqKey.startsWith('req_') || !item || typeof item !== 'object') continue
+        const mod = item.module
+        const method = item.method
+
+        if (mod === 'music.login.LoginServer' && method === 'Login') {
+          reactiveRefreshCount++
+          if (rejectRefresh) {
+            out[reqKey] = { code: 20277, data: {} }
+          } else {
+            out[reqKey] = {
+              code: 0,
+              data: {
+                str_musicid: '20268888',
+                musickey: 'Q_H_L_REACTIVE_RECOVERED',
+                refresh_key: 'RK_REACTIVE_2',
+                keyExpiresIn: 259200,
+                musickeyCreateTime: Math.floor(Date.now() / 1000),
+              },
+            }
+          }
+          continue
+        }
+
+        if (mod === 'music.musicasset.PlaylistBaseRead' && method === 'GetPlaylistByUin') {
+          if (
+            req.credential?.id === 'cred-106-revoked' ||
+            cookieHdr.includes('Q_H_L_REVOKED_ON_SERVER') ||
+            cookieHdr.includes('Q_H_L_BOTH_EXPIRED')
+          ) {
+            out[reqKey] = { code: 1000, data: {} }
+          } else {
+            out[reqKey] = {
+              code: 0,
+              data: { v_playlist: [{ dirId: 201, tid: 9001, dirName: '我喜欢', songNum: 36 }] },
+            }
+          }
+          continue
+        }
+
+        if (mod === 'VipLogin.VipLoginInter' && method === 'vip_login_base') {
+          if (cookieHdr.includes('Q_H_L_EXPIRED_PASTED_COOKIE')) {
+            out[reqKey] = {
+              code: 0,
+              data: { identity: { login: 0, uin: 0 }, userinfo: { uin: 0 } },
+            }
+          } else {
+            out[reqKey] = {
+              code: 0,
+              data: {
+                identity: { login: 1, vip: 1, HugeVip: 1, uin: 20268888 },
+                userinfo: { uin: 20268888, vip: 1 },
+              },
+            }
+          }
+          continue
+        }
+
+        if (
+          (mod === 'userInfo.BaseUserInfoServer' && method === 'get_user_baseinfo_v2') ||
+          (mod === 'music.UserInfo.userInfoServer' && method === 'GetUserBaseInfo')
+        ) {
+          out[reqKey] = {
+            code: 0,
+            data: { map_userinfo: { 20268888: { nick: '原地重登恢复号' } } },
+          }
+          continue
+        }
+
+        out[reqKey] = { code: 0, data: {} }
+      }
+
+      return { status: 200, headers: {}, body: out }
+    }
+    return null
+  }
+
+  const reactiveHarness = await createPluginHarness(
+    code,
+    {},
+    {
+      initialAccountConnection: { connectionId: 'conn-106-main', expired: false },
+      initialVault: [['conn-106-main', { kind: 'credential', id: 'cred-106-revoked' }]],
+      initialStorage: [['tx.sessions.v1', { list: [freshButRevokedSession] }]],
+      httpHandler: reactiveHttpHandler,
+    },
+  )
+
+  try {
+    // 2A. `library.refresh` encounters `code=1000` on `GetPlaylistByUin` -> reactively renews via `refresh_key` and succeeds!
+    const refreshedLib = await reactiveHarness.core.invokeAction('library.refresh', {})
+    assert.equal(reactiveRefreshCount, 1, 'Reactive AUTH_EXPIRED must invoke refreshSession')
+    assert.equal(refreshedLib.count, 1)
+
+    // 2B. Now simulate BOTH `musickey` AND `refresh_key` expired (`code=1000` + `LoginServer code=20277`)!
+    rejectRefresh = true
+    const deadSession = {
+      ...freshButRevokedSession,
+      musickey: 'Q_H_L_BOTH_EXPIRED',
+      cookieOverridden: true,
+    }
+    const expiryHarness = await createPluginHarness(
+      code,
+      {},
+      {
+        initialAccountConnection: { connectionId: 'conn-106-main', expired: false },
+        initialVault: [['conn-106-main', { kind: 'credential', id: 'cred-106-main' }]],
+        initialStorage: [['tx.sessions.v1', { list: [deadSession] }]],
+        httpHandler: reactiveHttpHandler,
+      },
+    )
+
+    try {
+      const hubAfterExpiry = await expiryHarness.core.invokeAction('hub.state', {
+        activeTab: 'library',
+        force: true,
+      })
+      // Must NOT silently remain `signedIn: true`!
+      assert.equal(hubAfterExpiry.signedIn, false, 'Expired session must exit ghost signed-in state')
+      assert.equal(hubAfterExpiry.authExpired, true, 'Hub state must flag authExpired=true')
+      assert.equal(
+        expiryHarness.viewStates.get('recommend')?.authExpired,
+        true,
+        'Recommend view state must also flag authExpired=true',
+      )
+      assert.ok(
+        expiryHarness.toasts.some((t) => t.level === 'warning' && /登录已过期/.test(t.message)),
+        'Must pop native warning toast when token + refresh_key both expire',
+      )
+      assert.ok(
+        expiryHarness.openedPages.includes('login'),
+        'Must automatically pop LoginModal (openView("login")) when refresh_key also expires',
+      )
+
+      // Pasting an already-expired Cookie (`vip_login_base` returns `uin: 0`) must be rejected immediately!
+      await assert.rejects(
+        () =>
+          expiryHarness.core.invokeAction('login.submitCookie', {
+            cookie: 'uin=o20268888; qm_keyst=Q_H_L_EXPIRED_PASTED_COOKIE',
+          }),
+        /已失效|未登录/,
+      )
+
+      // Submitting a valid Cookie inside the auto-opened standalone `LoginModal` must recover the session in-place and close `login`!
+      const reloginRes = await expiryHarness.core.invokeAction('login.submitCookie', {
+        cookie: 'uin=o20268888; qm_keyst=Q_H_L_FRESH_COOKIE_999; psrf_qqrefresh_token=RT_NEW_999',
+      })
+      assert.equal(reloginRes.ok, true)
+      assert.ok(
+        expiryHarness.closedPages.includes('login'),
+        'Completing standalone relogin must auto-close LoginModal',
+      )
+      const recoveredHub = await expiryHarness.core.invokeAction('hub.state', {
+        activeTab: 'library',
+        force: true,
+      })
+      assert.equal(recoveredHub.signedIn, true, 'Standalone relogin must restore signedIn=true in-place')
+      assert.equal(recoveredHub.authExpired, false)
+      assert.equal(recoveredHub.account?.nickname, '原地重登恢复号')
+      assert.equal(recoveredHub.qqPlaylists[0]?.trackCount, 36)
+    } finally {
+      await expiryHarness.dispose()
+    }
+  } finally {
+    await reactiveHarness.dispose()
+  }
+
+  // 10C. Denied `tx.credential` permission must emit clear Chinese permission guidance toast and NEVER bypass via session Cookie!
+  const deniedHarness = await createPluginHarness(
+    code,
+    {},
+    {
+      initialAccountConnection: { connectionId: 'conn-denied-1', expired: false },
+      initialStorage: [
+        [
+          'tx.sessions.v1',
+          {
+            list: [
+              {
+                ...staleSession,
+                connectionId: 'conn-denied-1',
+                musickeyCreateTime: Math.floor(Date.now() / 1000) - 30,
+                cookieOverridden: true,
+              },
+            ],
+          },
+        ],
+      ],
+      serviceOverrides: {
+        'permissions.query': async (data) => {
+          const key = data?.key?.key ?? data?.key
+          if (key === 'tx.credential') return { status: 'denied' }
+          return { status: 'granted' }
+        },
+        'permissions.request': async (data) => {
+          const key = data?.key?.key ?? data?.key
+          if (key === 'tx.credential') return { status: 'denied' }
+          return { status: 'granted' }
+        },
+      },
+      httpHandler: reactiveHttpHandler,
+    },
+  )
+
+  try {
+    await assert.rejects(
+      () => deniedHarness.core.invokeAction('library.refresh', {}),
+      /未开启「账号(?:登录)?凭据」权限/,
+    )
+    assert.ok(
+      deniedHarness.toasts.some(
+        (t) => t.level === 'warning' && /设置 → 插件管理 → QQ音乐 → 权限管理/.test(t.message),
+      ),
+      'Denied tx.credential must emit actionable Chinese permission toast',
+    )
+
+    // Cold-startup `validate()` with ungranted/denied permissions must NOT destroy saved login (`{ valid: true }`)
+    const startupValidate = await deniedHarness.sandbox.invoke(
+      'account',
+      'tx',
+      'validate',
+      [{ id: 'conn-denied-1', credential: { kind: 'credential', id: 'cred-1' } }],
+      new AbortController().signal,
+      'op-startup-validate',
+    )
+    assert.deepEqual(startupValidate, { valid: true })
+  } finally {
+    await deniedHarness.dispose()
+  }
+
+  // 10D. Un-updated legacy CeruMusic 2.8.0 host re-login collision workaround (`boundPlatformId` scoping)
+  const legacyHarness = await createPluginHarness(
+    code,
+    {},
+    {
+      // Simulate dead old connection `conn-dead-old` whose Vault credential is gone (`null`), while user adds new `conn-fresh-new` for same UIN `20268888`
+      initialStorage: [
+        [
+          'tx.sessions.v1',
+          {
+            list: [
+              {
+                ...staleSession,
+                connectionId: 'conn-dead-old',
+                boundPlatformId: '20268888',
+                musickeyCreateTime: Math.floor(Date.now() / 1000) - 30,
+              },
+            ],
+          },
+        ],
+      ],
+      initialVault: [['conn-fresh-new', { kind: 'credential', id: 'cred-fresh-new' }]],
+      httpHandler: reactiveHttpHandler,
+    },
+  )
+
+  try {
+    const profile1 = await legacyHarness.sandbox.invoke(
+      'account',
+      'tx',
+      'profile',
+      [{ id: 'conn-fresh-new', credential: { kind: 'credential', id: 'cred-fresh-new' } }],
+      new AbortController().signal,
+      'op-bind-fresh',
+    )
+    assert.match(
+      profile1.id,
+      /^20268888#conn-fre$/,
+      'Fresh connectionId must scope profile.id as <uin>#<connPrefix> so legacy host never throws platformId collision',
+    )
+    // Renewing the SAME `conn-fresh-new` (`renew:<id>`) must preserve the exact same `profile.id`!
+    const profileRenew = await legacyHarness.sandbox.invoke(
+      'account',
+      'tx',
+      'profile',
+      [{ id: 'conn-fresh-new', credential: { kind: 'credential', id: 'cred-fresh-new' } }],
+      new AbortController().signal,
+      'op-bind-renew',
+    )
+    assert.equal(profileRenew.id, profile1.id, 'renew:<id> must preserve boundPlatformId verbatim')
+  } finally {
+    await legacyHarness.dispose()
+  }
+})
+
 
 
 

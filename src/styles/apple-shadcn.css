@@ -5,8 +5,12 @@
 :host {
   display: block;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: 0;
+  contain: inline-size;
+  overflow-x: clip;
   font-family:
     -apple-system,
     BlinkMacSystemFont,
@@ -112,11 +116,14 @@
 /* Fix SDK mountComponent() anonymous wrapper div so 100% height & scrolling always work */
 :host > div {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: 0;
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
+  overflow-x: clip;
 }
 
 *,
@@ -134,10 +141,13 @@
   position: relative;
   flex: 1 1 auto;
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
   height: 100%;
   min-height: 0;
+  contain: inline-size;
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: clip;
   overscroll-behavior: contain;
   scroll-behavior: auto;
   color: var(--am-fg);
@@ -150,6 +160,7 @@
  * outer right edge of the CeruMusic window instead of floating inside the page. */
 .am-viewport.am-home-bleed {
   width: auto;
+  max-width: none;
   margin-left: -2rem;
   margin-right: -2rem;
 }
@@ -180,6 +191,9 @@
 
 .am-page-inner {
   width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
   padding: 6px 2rem 72px;
 }
 

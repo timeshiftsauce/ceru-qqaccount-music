@@ -22,6 +22,9 @@ const loadLoginState = useAction('login.state')
 const switchChannelAction = useAction<{ channel: 'qq' | 'wx' | 'cookie' }>('login.switchChannel')
 const refreshQrAction = useAction('login.refreshQr')
 const submitCookieAction = useAction<{ cookie: string }>('login.submitCookie')
+const toastAction = useAction<{ level?: 'info' | 'success' | 'warning' | 'error'; message: string }>(
+  'ui.toast',
+)
 
 const channelOptions = [
   { value: 'qq', label: 'QQ 扫码' },
@@ -31,16 +34,21 @@ const channelOptions = [
 
 const cookieInput = ref('')
 const busy = ref(false)
-const localError = ref('')
+
+function notifyError(err: unknown) {
+  const msg = (err instanceof Error ? err.message : String(err || '')).trim()
+  if (!msg || /^未开启「.+?」权限/.test(msg)) return
+  void toastAction({ level: 'error', message: msg }).catch(() => {})
+}
 
 const currentChannel = computed<'qq' | 'wx' | 'cookie'>(
   () => state.value?.custom?.channel || 'qq',
 )
 
+const reloginReason = computed(() => String(state.value?.custom?.reason || '').trim())
 const qrSrc = computed(() => state.value?.custom?.qrImage || state.value?.qrImage || '')
 const qrStatus = computed(() => state.value?.custom?.status || state.value?.status || 'waiting')
 const statusText = computed(() => {
-  if (localError.value) return localError.value
   if (state.value?.custom?.message) return state.value.custom.message
   if (state.value?.error) return state.value.error
   if (currentChannel.value === 'qq') return '打开手机 QQ 扫一扫授权登录'
@@ -54,12 +62,11 @@ async function handleSelectChannel(val: string) {
     | 'wx'
     | 'cookie'
   if (busy.value || currentChannel.value === ch) return
-  localError.value = ''
   busy.value = true
   try {
     await switchChannelAction({ channel: ch })
   } catch (err) {
-    localError.value = err instanceof Error ? err.message : String(err)
+    notifyError(err)
   } finally {
     busy.value = false
   }
@@ -67,12 +74,11 @@ async function handleSelectChannel(val: string) {
 
 async function handleRefreshQr() {
   if (busy.value) return
-  localError.value = ''
   busy.value = true
   try {
     await refreshQrAction()
   } catch (err) {
-    localError.value = err instanceof Error ? err.message : String(err)
+    notifyError(err)
   } finally {
     busy.value = false
   }
@@ -81,15 +87,20 @@ async function handleRefreshQr() {
 async function handleCookieSubmit() {
   const raw = cookieInput.value.trim()
   if (!raw) {
-    localError.value = '请先粘贴有效的 QQ音乐 Cookie 或 JSON 凭据'
+    void toastAction({
+      level: 'warning',
+      message: '请先粘贴有效的 QQ音乐 Cookie 或 JSON 凭据',
+    }).catch(() => {})
     return
   }
-  localError.value = ''
   busy.value = true
   try {
-    await submitCookieAction({ cookie: raw })
+    const res = (await submitCookieAction({ cookie: raw })) as { message?: string } | null
+    if (res?.message) {
+      void toastAction({ level: 'success', message: res.message }).catch(() => {})
+    }
   } catch (err) {
-    localError.value = err instanceof Error ? err.message : String(err)
+    notifyError(err)
   } finally {
     busy.value = false
   }
@@ -102,6 +113,10 @@ onMounted(() => {
 
 <template>
   <div class="am-login-shell" :data-theme="theme">
+    <div v-if="reloginReason" class="am-relogin-reason">
+      {{ reloginReason }}
+    </div>
+
     <div class="am-login-tabs">
       <UiTabs
         :model-value="currentChannel"
@@ -139,7 +154,7 @@ onMounted(() => {
           </Transition>
         </div>
 
-        <p class="am-login-hint" :class="{ err: !!localError || qrStatus === 'error' }">
+        <p class="am-login-hint" :class="{ err: qrStatus === 'error' }">
           {{ statusText }}
         </p>
 
@@ -157,8 +172,7 @@ onMounted(() => {
           rows="5"
           placeholder="uin=o123456; qm_keyst=Q_H_L_...; psrf_musickey_createtime=..."
         />
-        <p v-if="localError" class="am-login-hint err">{{ localError }}</p>
-        <p v-else class="am-login-hint">
+        <p class="am-login-hint">
           <KeyRound :size="12" style="vertical-align: -1px; margin-right: 4px" />
           支持浏览器 `y.qq.com` 请求头 Cookie 字符串或 `{ uin, musickey }` JSON
         </p>
@@ -186,8 +200,20 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
   padding: 12px 14px 10px;
+}
+
+.am-relogin-reason {
+  width: 100%;
+  padding: 8px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--am-gold) 32%, transparent);
+  background: var(--am-gold-soft);
+  color: var(--am-gold);
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: center;
 }
 
 .am-login-tabs {

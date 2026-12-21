@@ -1,5 +1,6 @@
 import type {
   CredentialRef,
+  JsonValue,
   OperationContext,
   PluginContext,
 } from '@shiqianjiang/ceru-plugin-sdk'
@@ -7,6 +8,7 @@ import {
   MUSICU_URL,
   MUSICS_URL,
   PERMISSION_KEYS,
+  PERMISSION_LABELS,
   QQ_ORIGIN,
   QQ_REFERER,
   WEB_USER_AGENT,
@@ -39,6 +41,14 @@ export class QqApiError extends Error {
   }
 }
 
+export interface EnsurePermissionOptions {
+  notifyOnDenied?: boolean
+  contextLabel?: string
+  forceToast?: boolean
+  silentToast?: boolean
+  skipPrompt?: boolean
+}
+
 export interface RpcSingleCall {
   module: string
   method: string
@@ -53,9 +63,17 @@ export interface RpcCallOptions {
   preserveBool?: boolean
   operation: OperationContext
   timeoutMs?: number
+  permissionContext?: string
+  silentPermissionToast?: boolean
+  skipPermissionPrompt?: boolean
+  /** True only during pre-login Cookie verification before credentials are stored in Vault */
+  preLoginVerify?: boolean
 }
 
-const AUTH_EXPIRED_CODES = new Set([1000, 104400, 104401])
+const STORAGE_DEVICE_IDS_KEY = 'tx.deviceIds.v1'
+const PERMISSION_TOAST_COOLDOWN_MS = 15_000
+const CREDENTIAL_AUTH_ERROR_RE = /未授权此来源使用账号凭据|账号授权已撤销|此功能尚未获得授权/
+const AUTH_EXPIRED_CODES = new Set([1000, 1002, 104400, 104401])
 const RATE_LIMIT_CODES = new Set([2000, 2001, 700000, 104604])
 
 function convertBooleansToInts(value: unknown): unknown {
@@ -71,31 +89,79 @@ function convertBooleansToInts(value: unknown): unknown {
   return value
 }
 
-export function buildSessionCookie(session: Pick<QqSessionRecord, 'uin' | 'musickey' | 'loginType' | 'encryptUin'>): string {
-  const cleanUin = String(session.uin).replace(/^o+/i, '').trim()
+function sanitizeCookieTokenValue(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/[^\x21-\x7e]/g, '')
+    .replace(/[;,\\"]/g, '')
+    .trim()
+}
+
+export function buildSessionCookie(
+  session: Pick<QqSessionRecord, 'uin' | 'musickey' | 'loginType' | 'encryptUin'>,
+): string {
+  const cleanUin = sanitizeCookieTokenValue(String(session.uin).replace(/^o+/i, ''))
+  const cleanKey = sanitizeCookieTokenValue(session.musickey)
+  const loginType = session.loginType || (cleanKey.startsWith('W_X') ? 1 : 2)
   const parts = [
     `uin=o${cleanUin}`,
     `qqmusic_uin=${cleanUin}`,
-    `qm_keyst=${session.musickey}`,
-    `qqmusic_key=${session.musickey}`,
-    `tmeLoginType=${session.loginType || (session.musickey.startsWith('W_X') ? 1 : 2)}`,
+    `qm_keyst=${cleanKey}`,
+    `qqmusic_key=${cleanKey}`,
+    `tmeLoginType=${loginType}`,
   ]
-  if (session.encryptUin) {
-    parts.push(`euin=${session.encryptUin}`)
+  const cleanEuin = sanitizeCookieTokenValue(session.encryptUin)
+  if (cleanEuin) {
+    parts.push(`euin=${cleanEuin}`)
   }
   return parts.join('; ')
 }
 
 export class QqMusicClient {
-  private readonly openUdid: string
-  private readonly qimei36: string
-  private readonly guid: string
-  private networkDeniedLogged = false
+  private openUdid: string
+  private qimei36: string
+  private guid: string
+  private loaded = false
+  private readonly lastPermissionToastAt = new Map<string, number>()
 
   constructor(private readonly ctx: PluginContext) {
     this.openUdid = randomHex(16)
     this.qimei36 = randomHex(18)
     this.guid = randomHex(16)
+  }
+
+  async ensureLoaded(): Promise<void> {
+    if (this.loaded) return
+    this.loaded = true
+    try {
+      const saved = (await this.ctx.storage.get(STORAGE_DEVICE_IDS_KEY)) as {
+        openUdid?: string
+        qimei36?: string
+        guid?: string
+      } | null
+      if (
+        saved &&
+        typeof saved.openUdid === 'string' &&
+        /^[0-9a-f]{24,64}$/i.test(saved.openUdid) &&
+        typeof saved.qimei36 === 'string' &&
+        /^[0-9a-f]{24,64}$/i.test(saved.qimei36) &&
+        typeof saved.guid === 'string' &&
+        /^[0-9a-f]{24,64}$/i.test(saved.guid)
+      ) {
+        this.openUdid = saved.openUdid
+        this.qimei36 = saved.qimei36
+        this.guid = saved.guid
+        return
+      }
+      await this.ctx.storage.set(STORAGE_DEVICE_IDS_KEY, {
+        openUdid: this.openUdid,
+        qimei36: this.qimei36,
+        guid: this.guid,
+      } as unknown as JsonValue)
+    } catch (err) {
+      this.ctx.log?.debug?.('[client] 读取持久化设备标识失败，使用当前会话随机标识', {
+        message: err instanceof Error ? err.message : String(err),
+      })
+    }
   }
 
   getDeviceGuid(): string {
@@ -110,9 +176,59 @@ export class QqMusicClient {
     }
   }
 
-  async ensurePermission(key: string, operation?: OperationContext, required = true): Promise<boolean> {
+  log(
+    level: 'debug' | 'info' | 'warn' | 'error',
+    message: string,
+    details?: Record<string, unknown>,
+  ): void {
+    this.ctx.log?.[level]?.(message, details as unknown as Record<string, JsonValue>)
+  }
+
+  formatPermissionMessage(key: string, contextLabel?: string): string {
+    const label = PERMISSION_LABELS[key] || key
+    const actionHint = contextLabel ? `，无法${contextLabel}` : ''
+    return `未开启「${label}」权限${actionHint}。请前往「设置 → 插件管理 → QQ音乐 → 权限管理」手动开启后重试`
+  }
+
+  notifyPermissionMissing(
+    key: string,
+    contextLabel?: string,
+    options?: { force?: boolean },
+  ): string {
+    const message = this.formatPermissionMessage(key, contextLabel)
+    const now = Date.now()
+    const lastAt = this.lastPermissionToastAt.get(key) || 0
+    if (options?.force || now - lastAt >= PERMISSION_TOAST_COOLDOWN_MS) {
+      this.lastPermissionToastAt.set(key, now)
+      this.ctx.log?.warn?.('[perm] 插件权限未开启', {
+        key,
+        label: PERMISSION_LABELS[key] || key,
+        context: contextLabel || '',
+      })
+      if (this.ctx.ui && typeof this.ctx.ui.toast === 'function') {
+        void this.ctx.ui.toast({ level: 'warning', message }).catch(() => {})
+      }
+    }
+    return message
+  }
+
+  async ensurePermission(
+    key: string,
+    operation?: OperationContext,
+    requiredOrOptions: boolean | EnsurePermissionOptions = true,
+    explicitOptions?: EnsurePermissionOptions,
+  ): Promise<boolean> {
+    const options =
+      typeof requiredOrOptions === 'object' && requiredOrOptions !== null
+        ? requiredOrOptions
+        : explicitOptions
+    const required =
+      typeof requiredOrOptions === 'boolean'
+        ? requiredOrOptions
+        : requiredOrOptions?.notifyOnDenied !== false
+
     let { status } = await this.ctx.permissions.query({ key })
-    if (status === 'prompt') {
+    if (status === 'prompt' && !options?.skipPrompt) {
       const grant = await this.ctx.permissions.request({
         key,
         intent: operation?.userIntent,
@@ -120,11 +236,14 @@ export class QqMusicClient {
       status = grant.status
     }
     if (status !== 'granted') {
+      const message =
+        (required || options?.notifyOnDenied) && !options?.silentToast
+          ? this.notifyPermissionMissing(key, options?.contextLabel, {
+              force: options?.forceToast,
+            })
+          : this.formatPermissionMessage(key, options?.contextLabel)
       if (required) {
-        if (!this.networkDeniedLogged) {
-          this.networkDeniedLogged = true
-        }
-        throw new QqApiError('PERMISSION_DENIED', `请在插件权限设置中允许「${key}」权限`)
+        throw new QqApiError('PERMISSION_DENIED', message)
       }
       return false
     }
@@ -132,10 +251,11 @@ export class QqMusicClient {
   }
 
   private buildComm(platform: QqPlatformProfile, session?: QqSessionRecord | null): Record<string, unknown> {
-    const uin = session?.uin ? String(session.uin).replace(/^o+/i, '') : '0'
+    const uin = session?.uin ? String(session.uin).replace(/^o+/i, '').trim() : '0'
+    const numericUin = Number(uin) || 0
     const musickey = session?.musickey || ''
     const gtk = musickey ? hash33(musickey, 5381) : 5381
-    const loginType = session?.loginType || (musickey.startsWith('W_X') ? 1 : 2)
+    const loginType = Number(session?.loginType || (musickey.startsWith('W_X') ? 1 : 2))
 
     if (platform === 'webAnon') {
       return {
@@ -151,9 +271,9 @@ export class QqMusicClient {
 
     if (platform === 'android') {
       return {
-        ct: '11',
-        cv: '20090008',
-        v: '20090008',
+        ct: 11,
+        cv: 20090008,
+        v: 20090008,
         chid: '10003505',
         tmeAppID: 'qqmusic',
         format: 'json',
@@ -165,9 +285,9 @@ export class QqMusicClient {
         ...(musickey && uin !== '0'
           ? {
               qq: uin,
-              uin,
+              uin: numericUin || uin,
               authst: musickey,
-              tmeLoginType: String(loginType),
+              tmeLoginType: loginType,
               g_tk: gtk,
             }
           : {}),
@@ -241,8 +361,25 @@ export class QqMusicClient {
       timeoutMs = 12000,
     } = options
 
+    const callNames = calls.map((c) => `${c.module}.${c.method}`)
+    const startedAt = Date.now()
+
     operation.signal.throwIfAborted()
-    await this.ensurePermission(PERMISSION_KEYS.NETWORK, operation, true)
+    await this.ensureLoaded()
+    await this.ensurePermission(PERMISSION_KEYS.NETWORK, operation, true, {
+      contextLabel: options.permissionContext || '连接 QQ音乐服务接口',
+      silentToast: options.silentPermissionToast,
+      skipPrompt: options.skipPermissionPrompt,
+    })
+
+    const hasAccountAuth = Boolean(credential?.kind === 'credential' || session?.musickey)
+    if (hasAccountAuth && !options.preLoginVerify) {
+      await this.ensurePermission(PERMISSION_KEYS.CREDENTIAL, operation, true, {
+        contextLabel: options.permissionContext || '使用当前登录账号访问 QQ音乐接口',
+        silentToast: options.silentPermissionToast,
+        skipPrompt: options.skipPermissionPrompt,
+      })
+    }
 
     const envelope: Record<string, unknown> = {
       comm: this.buildComm(platform, session),
@@ -260,10 +397,14 @@ export class QqMusicClient {
       ? `${MUSICS_URL}?_=${Date.now()}&sign=${encodeURIComponent(zzcSign(bodyText))}`
       : MUSICU_URL
 
-    const useVaultCredential =
-      !!credential &&
-      !session?.cookieOverridden &&
-      (await this.ensurePermission(PERMISSION_KEYS.CREDENTIAL, operation, false))
+    const useVaultCredential = Boolean(
+      credential?.kind === 'credential' && !session?.cookieOverridden && !options.preLoginVerify,
+    )
+    const authMode = useVaultCredential
+      ? 'vault'
+      : session?.musickey
+        ? 'session-cookie'
+        : 'anon'
 
     const headers: Record<string, string> = {
       'Content-Type': 'application/json; charset=utf-8',
@@ -291,27 +432,81 @@ export class QqMusicClient {
           ...(useVaultCredential && credential ? { credential } : {}),
         })
       } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err)
+        if (CREDENTIAL_AUTH_ERROR_RE.test(errMsg)) {
+          const contextLabel = options.permissionContext || '使用当前登录账号访问 QQ音乐接口'
+          const message = options.silentPermissionToast
+            ? this.formatPermissionMessage(PERMISSION_KEYS.CREDENTIAL, contextLabel)
+            : this.notifyPermissionMissing(PERMISSION_KEYS.CREDENTIAL, contextLabel)
+          throw new QqApiError('PERMISSION_DENIED', message)
+        }
         if (attempt === 0 && !operation.signal.aborted) {
+          this.ctx.log?.warn?.('[rpc] QQ音乐网络请求异常，准备第 2 次重试', {
+            calls: callNames,
+            platform,
+            authMode,
+            elapsedMs: Date.now() - startedAt,
+            message: errMsg,
+          })
           await this.delayMs(350, operation.signal)
           continue
+        }
+        if (!operation.signal.aborted) {
+          this.ctx.log?.error?.('[rpc] QQ音乐网络请求失败', {
+            calls: callNames,
+            platform,
+            authMode,
+            elapsedMs: Date.now() - startedAt,
+            message: errMsg,
+          })
         }
         throw err
       }
 
+      const elapsedMs = Date.now() - startedAt
       const parsed = this.parseJsonBody(resp.body)
       if (resp.status < 200 || resp.status >= 300 || !parsed) {
         if (attempt === 0 && resp.status >= 500 && !operation.signal.aborted) {
+          this.ctx.log?.warn?.('[rpc] QQ音乐网关返回 5xx，准备重试', {
+            calls: callNames,
+            status: resp.status,
+            elapsedMs,
+          })
           await this.delayMs(350, operation.signal)
           continue
         }
+        this.ctx.log?.error?.('[rpc] QQ音乐服务响应异常', {
+          calls: callNames,
+          platform,
+          authMode,
+          status: resp.status,
+          hasJson: Boolean(parsed),
+          elapsedMs,
+        })
         throw new QqApiError('NETWORK_ERROR', `QQ音乐服务响应异常 (HTTP ${resp.status})`)
       }
 
       const globalCode = Number(parsed.code ?? 0)
       if (AUTH_EXPIRED_CODES.has(globalCode)) {
+        this.ctx.log?.warn?.('[rpc] QQ音乐网关返回登录过期状态码', {
+          calls: callNames,
+          platform,
+          authMode,
+          uin: session?.uin || '',
+          globalCode,
+          elapsedMs,
+        })
         throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录状态已过期', globalCode)
       }
       if (RATE_LIMIT_CODES.has(globalCode)) {
+        this.ctx.log?.warn?.('[rpc] QQ音乐网关触发限流/风控状态码', {
+          calls: callNames,
+          platform,
+          authMode,
+          globalCode,
+          attempt: attempt + 1,
+          elapsedMs,
+        })
         if (attempt === 0) {
           await this.delayMs(650, operation.signal)
           continue
@@ -319,30 +514,84 @@ export class QqMusicClient {
         throw new QqApiError('RATE_LIMITED', 'QQ音乐接口请求过于频繁，请稍后再试', globalCode)
       }
       if (globalCode !== 0) {
+        this.ctx.log?.error?.('[rpc] QQ音乐网关返回非 0 顶层错误码', {
+          calls: callNames,
+          platform,
+          authMode,
+          globalCode,
+          elapsedMs,
+        })
         throw new QqApiError('NETWORK_ERROR', `QQ音乐网关返回错误 (${globalCode})`, globalCode)
       }
 
       let hitRateLimit = false
+      let rateLimitSubCode = 0
       const results: any[] = []
+      const subCodes: Record<string, number> = {}
       for (let idx = 0; idx < calls.length; idx++) {
         const sub = parsed[`req_${idx}`] ?? (calls.length === 1 ? parsed.req : undefined)
         const subCode = Number(sub?.code ?? 0)
+        subCodes[callNames[idx]] = subCode
         if (AUTH_EXPIRED_CODES.has(subCode)) {
+          this.ctx.log?.warn?.('[rpc] QQ音乐子接口返回登录凭据失效状态码', {
+            call: callNames[idx],
+            platform,
+            authMode,
+            uin: session?.uin || '',
+            subCode,
+            elapsedMs,
+          })
           throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录凭据已失效', subCode)
         }
         if (RATE_LIMIT_CODES.has(subCode)) {
           hitRateLimit = true
+          rateLimitSubCode = subCode
           break
+        }
+        if (subCode !== 0) {
+          this.ctx.log?.warn?.('[rpc] QQ音乐子接口返回非 0 业务码', {
+            call: callNames[idx],
+            platform,
+            authMode,
+            subCode,
+            elapsedMs,
+          })
         }
         results.push(sub)
       }
 
       if (hitRateLimit) {
+        this.ctx.log?.warn?.('[rpc] QQ音乐子接口触发限流', {
+          calls: callNames,
+          platform,
+          authMode,
+          subCode: rateLimitSubCode,
+          attempt: attempt + 1,
+          elapsedMs,
+        })
         if (attempt === 0 && session?.musickey) {
           await this.delayMs(500, operation.signal)
           continue
         }
-        throw new QqApiError('RATE_LIMITED', 'QQ音乐接口访问繁忙，请稍后重试')
+        throw new QqApiError('RATE_LIMITED', 'QQ音乐接口访问繁忙，请稍后重试', rateLimitSubCode)
+      }
+
+      if (elapsedMs >= 2500) {
+        this.ctx.log?.info?.('[rpc] QQ音乐慢请求完成', {
+          calls: callNames,
+          platform,
+          authMode,
+          subCodes,
+          elapsedMs,
+        })
+      } else {
+        this.ctx.log?.debug?.('[rpc] QQ音乐请求完成', {
+          calls: callNames,
+          platform,
+          authMode,
+          subCodes,
+          elapsedMs,
+        })
       }
 
       return results
@@ -385,6 +634,10 @@ export class QqMusicClient {
     try {
       return JSON.parse(cleaned) as T
     } catch {
+      this.ctx.log?.warn?.('[http] 解析 QQ音乐 JSON 响应失败', {
+        url,
+        previewLen: cleaned.length,
+      })
       throw new QqApiError('NETWORK_ERROR', '无法解析 QQ音乐 JSON 响应')
     }
   }
@@ -400,7 +653,13 @@ export class QqMusicClient {
     },
   ): Promise<string> {
     options.operation.signal.throwIfAborted()
+    await this.ensureLoaded()
     await this.ensurePermission(PERMISSION_KEYS.NETWORK, options.operation, true)
+    if (options.session?.musickey) {
+      await this.ensurePermission(PERMISSION_KEYS.CREDENTIAL, options.operation, true, {
+        contextLabel: '携带账号状态访问 QQ音乐页面接口',
+      })
+    }
 
     const fullUrl = this.appendQuery(url, options.query)
     const headers: Record<string, string> = {
@@ -413,6 +672,7 @@ export class QqMusicClient {
       headers.Cookie = buildSessionCookie(options.session)
     }
 
+    const startedAt = Date.now()
     const resp = await this.ctx.http.request({
       url: fullUrl,
       method: 'GET',
@@ -420,6 +680,11 @@ export class QqMusicClient {
       permissionKey: PERMISSION_KEYS.NETWORK,
       operation: options.operation,
       timeoutMs: options.timeoutMs ?? 12000,
+    })
+    this.ctx.log?.debug?.('[http] GET 文本请求完成', {
+      url,
+      status: resp.status,
+      elapsedMs: Date.now() - startedAt,
     })
 
     if (typeof resp.body === 'string') return resp.body
@@ -438,21 +703,42 @@ export class QqMusicClient {
     timeoutMs?: number
   }) {
     options.operation.signal.throwIfAborted()
+    await this.ensureLoaded()
     await this.ensurePermission(PERMISSION_KEYS.NETWORK, options.operation, true)
     const fullUrl = this.appendQuery(options.url, options.query)
-    return this.ctx.http.request({
-      url: fullUrl,
-      method: options.method ?? 'GET',
-      headers: {
-        'User-Agent': WEB_USER_AGENT,
-        ...options.headers,
-      },
-      ...(options.body !== undefined ? { body: options.body } : {}),
-      ...(options.responseType === 'arraybuffer' ? { responseType: 'arraybuffer' } : {}),
-      permissionKey: PERMISSION_KEYS.NETWORK,
-      operation: options.operation,
-      timeoutMs: options.timeoutMs ?? 15000,
-    })
+    const startedAt = Date.now()
+    try {
+      const resp = await this.ctx.http.request({
+        url: fullUrl,
+        method: options.method ?? 'GET',
+        headers: {
+          'User-Agent': WEB_USER_AGENT,
+          ...options.headers,
+        },
+        ...(options.body !== undefined ? { body: options.body } : {}),
+        ...(options.responseType === 'arraybuffer' ? { responseType: 'arraybuffer' } : {}),
+        permissionKey: PERMISSION_KEYS.NETWORK,
+        operation: options.operation,
+        timeoutMs: options.timeoutMs ?? 15000,
+      })
+      this.ctx.log?.debug?.('[http] 原始请求完成', {
+        method: options.method ?? 'GET',
+        url: options.url,
+        status: resp.status,
+        elapsedMs: Date.now() - startedAt,
+      })
+      return resp
+    } catch (err) {
+      if (!options.operation.signal.aborted) {
+        this.ctx.log?.warn?.('[http] 原始请求失败', {
+          method: options.method ?? 'GET',
+          url: options.url,
+          elapsedMs: Date.now() - startedAt,
+          message: err instanceof Error ? err.message : String(err),
+        })
+      }
+      throw err
+    }
   }
 
   private appendQuery(baseUrl: string, query?: Record<string, string | number | undefined>): string {

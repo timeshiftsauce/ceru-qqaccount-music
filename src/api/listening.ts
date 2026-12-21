@@ -696,6 +696,32 @@ export class QqListeningService {
       ),
     ])
 
+    const settled = [powerRes, homeRes, overviewRes, profileRes, recentRes]
+    for (const item of settled) {
+      if (
+        item.status === 'rejected' &&
+        item.reason instanceof QqApiError &&
+        (item.reason.code === 'AUTH_EXPIRED' ||
+          item.reason.code === 'AUTH_REQUIRED' ||
+          item.reason.code === 'PERMISSION_DENIED')
+      ) {
+        throw item.reason
+      }
+    }
+    const rejectedCount = settled.filter((r) => r.status === 'rejected').length
+    if (rejectedCount === settled.length) {
+      const firstErr = (settled[0] as PromiseRejectedResult).reason
+      throw firstErr instanceof Error
+        ? firstErr
+        : new QqApiError('NETWORK_ERROR', '获取 QQ音乐听歌报告失败，请稍后重试')
+    }
+    if (rejectedCount > 0) {
+      this.client.log('warn', '[listening] QQ音乐听歌报告部分子接口请求失败', {
+        uin: cleanUin,
+        rejectedCount,
+      })
+    }
+
     const powerData = powerRes.status === 'fulfilled' ? powerRes.value : null
     const homeData = homeRes.status === 'fulfilled' ? homeRes.value : null
     const overviewData = overviewRes.status === 'fulfilled' ? overviewRes.value : null

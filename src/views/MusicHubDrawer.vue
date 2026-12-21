@@ -67,6 +67,7 @@ interface LibraryPlaylistDetailState {
   nextCursor?: string
   loading: boolean
   loadingMore: boolean
+  loadMoreError?: string
   error?: string
 }
 
@@ -193,8 +194,13 @@ const startRadioAction = useAction<{
 }>('radio.start')
 const stopRadioAction = useAction<{ restore: boolean }>('radio.stop')
 const updateSettingsAction = useAction<Partial<PluginRuntimeSettings>>('hub.updateSettings')
+const toastAction = useAction<{ level?: 'info' | 'success' | 'warning' | 'error'; message: string }>(
+  'ui.toast',
+)
+const openReloginAction = useAction('auth.openRelogin')
 
 const viewportRef = ref<HTMLElement | null>(null)
+const playlistLoadMoreRef = ref<HTMLElement | null>(null)
 const currentTab = ref<'library' | 'report' | 'explore' | 'settings'>('library')
 const tabTransitionName = ref<'am-fade-slide' | 'am-nav-push' | 'am-nav-pop'>('am-fade-slide')
 const libraryTransitionName = ref<'am-nav-push' | 'am-nav-pop'>('am-nav-push')
@@ -209,9 +215,28 @@ const playlistTrackFilter = ref('')
 const bioExpanded = ref(false)
 const busy = ref(false)
 const syncingLikes = ref(false)
+const reloginBusy = ref(false)
 const playingPlaylistId = ref<string | null>(null)
-const banner = ref<{ kind: 'ok' | 'err'; text: string } | null>(null)
 const previousArtistMidBeforeAlbum = ref<string>('')
+
+function notify(level: 'info' | 'success' | 'warning' | 'error', rawMsg: unknown) {
+  const message = (rawMsg instanceof Error ? rawMsg.message : String(rawMsg || '')).trim()
+  if (!message) return
+  if (/^未开启「.+?」权限/.test(message) || /登录已过期且自动续期失败/.test(message)) return
+  void toastAction({ level, message }).catch(() => {})
+}
+
+async function handleOpenRelogin() {
+  if (reloginBusy.value) return
+  reloginBusy.value = true
+  try {
+    await openReloginAction()
+  } catch (err) {
+    notify('error', err)
+  } finally {
+    reloginBusy.value = false
+  }
+}
 
 // 0ms Optimistic Level-2 / Level-3 Sub-Page State & Client SWR Caches
 const activeLibraryPlaylist = ref<LibraryPlaylistDetailState | null>(null)
@@ -288,6 +313,7 @@ const lastPollAt = ref(0)
 let pollTimer: ReturnType<typeof setTimeout> | null = null
 let scrobblePollTimer: ReturnType<typeof setTimeout> | null = null
 let viewportResizeObserver: ResizeObserver | null = null
+let loadMoreObserver: IntersectionObserver | null = null
 
 // Modals
 const showPushModal = ref(false)
@@ -564,6 +590,29 @@ function setViewportScrollInstant(top: number) {
   })
 }
 
+function checkAutoLoadMore() {
+  const el = viewportRef.value
+  const cur = activeLibraryPlaylist.value
+  if (
+    !el ||
+    !isPageVisible.value ||
+    el.clientHeight <= 0 ||
+    currentTab.value !== 'library' ||
+    !cur ||
+    !cur.nextCursor ||
+    cur.loading ||
+    cur.loadingMore ||
+    cur.loadMoreError ||
+    Boolean(playlistTrackFilter.value.trim())
+  ) {
+    return
+  }
+  const remaining = el.scrollHeight - el.scrollTop - el.clientHeight
+  if (remaining <= 360) {
+    void loadMorePlaylistTracks()
+  }
+}
+
 function handleViewportScroll() {
   closeCtxMenu()
   if (isProgrammaticScroll) return
@@ -574,6 +623,7 @@ function handleViewportScroll() {
   const el = viewportRef.value
   if (!el || !isPageVisible.value || el.clientHeight <= 0) return
   scrollPositions.set(getActiveStageScrollKey(), el.scrollTop)
+  checkAutoLoadMore()
 }
 
 function onStageBeforeLeave() {
@@ -594,6 +644,7 @@ function onStageAfterEnter() {
   ) {
     setViewportScrollInstant(pendingScrollTop.value)
   }
+  checkAutoLoadMore()
 }
 
 const filteredQqPlaylists = computed(() => {
@@ -614,22 +665,22 @@ const filteredLocalPlaylists = computed(() => {
   return list.filter((item) => item.name.toLowerCase().includes(q))
 })
 
-async function runTask(fn: () => Promise<any>, okText?: string) {
+async function runTask(
+  fn: () => Promise<any>,
+  okText?: string,
+  opts?: { suppressResultToast?: boolean },
+) {
   if (busy.value) return
   busy.value = true
-  banner.value = null
   try {
     const res = await fn()
     if (okText) {
-      banner.value = { kind: 'ok', text: okText }
-    } else if (res?.message) {
-      banner.value = { kind: 'ok', text: String(res.message) }
+      notify('success', okText)
+    } else if (!opts?.suppressResultToast && res?.message) {
+      notify(res?.cancelled ? 'info' : 'success', String(res.message))
     }
   } catch (err) {
-    banner.value = {
-      kind: 'err',
-      text: err instanceof Error ? err.message : String(err),
-    }
+    notify('error', err)
   } finally {
     busy.value = false
   }
@@ -717,10 +768,7 @@ async function ensureReportLoaded(force = false) {
     await refreshReportAction()
     lastPollAt.value = Date.now()
   } catch (err) {
-    banner.value = {
-      kind: 'err',
-      text: err instanceof Error ? err.message : String(err),
-    }
+    notify('error', err)
   } finally {
     reportRefreshing.value = false
   }
@@ -759,8 +807,10 @@ async function fetchAndHydrateLibraryPlaylist(
         nextCursor: cached.nextCursor,
         loading: false,
         loadingMore: false,
+        loadMoreError: undefined,
         error: undefined,
       }
+      void nextTick(() => checkAutoLoadMore())
     }
     return
   }
@@ -814,8 +864,10 @@ async function fetchAndHydrateLibraryPlaylist(
       nextCursor: res?.nextCursor,
       loading: false,
       loadingMore: false,
+      loadMoreError: undefined,
       error: undefined,
     }
+    void nextTick(() => checkAutoLoadMore())
   } catch (err) {
     if (
       seq !== playlistFetchSeq ||
@@ -824,11 +876,13 @@ async function fetchAndHydrateLibraryPlaylist(
     ) {
       return
     }
+    const errMsg = err instanceof Error ? err.message : String(err)
+    notify('error', errMsg)
     activeLibraryPlaylist.value = {
       ...activeLibraryPlaylist.value,
       loading: false,
       loadingMore: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: errMsg,
     }
   }
 }
@@ -860,6 +914,7 @@ function openPlaylistOptimistic(pl: QqPlaylistSummary, force = false) {
     nextCursor: cacheValid && cached ? cached.nextCursor : undefined,
     loading: !cacheValid,
     loadingMore: false,
+    loadMoreError: undefined,
   }
 
   if (!cacheValid) {
@@ -876,6 +931,8 @@ function openPlaylistOptimistic(pl: QqPlaylistSummary, force = false) {
       },
       force,
     )
+  } else {
+    void nextTick(() => checkAutoLoadMore())
   }
 }
 
@@ -894,15 +951,18 @@ function retryActiveLibraryPlaylist() {
   if (!cur) return
   cur.loading = true
   cur.error = undefined
+  cur.loadMoreError = undefined
   void fetchAndHydrateLibraryPlaylist(cur, true)
 }
 
-async function loadMorePlaylistTracks() {
+async function loadMorePlaylistTracks(manual = false) {
   const cur = activeLibraryPlaylist.value
   if (!cur || !cur.nextCursor || cur.loadingMore) return
+  if (!manual && cur.loadMoreError) return
   const cacheKey = playlistCacheKey(cur)
   const cursor = cur.nextCursor
   cur.loadingMore = true
+  cur.loadMoreError = undefined
   try {
     const res = (await fetchPlaylistTracksAction({
       id: cur.id,
@@ -927,6 +987,7 @@ async function loadMorePlaylistTracks() {
     )
     activeLibraryPlaylist.value.tracks = [...activeLibraryPlaylist.value.tracks, ...appended]
     activeLibraryPlaylist.value.nextCursor = res?.nextCursor
+    activeLibraryPlaylist.value.loadMoreError = undefined
     const cached = playlistClientCache.get(cacheKey)
     if (cached) {
       playlistClientCache.set(cacheKey, {
@@ -936,11 +997,13 @@ async function loadMorePlaylistTracks() {
         cachedAt: Date.now(),
       })
     }
+    void nextTick(() => checkAutoLoadMore())
   } catch (err) {
-    banner.value = {
-      kind: 'err',
-      text: err instanceof Error ? err.message : String(err),
+    const msg = err instanceof Error ? err.message : String(err)
+    if (activeLibraryPlaylist.value && playlistCacheKey(activeLibraryPlaylist.value) === cacheKey) {
+      activeLibraryPlaylist.value.loadMoreError = msg
     }
+    notify('error', msg)
   } finally {
     if (activeLibraryPlaylist.value && playlistCacheKey(activeLibraryPlaylist.value) === cacheKey) {
       activeLibraryPlaylist.value.loadingMore = false
@@ -999,22 +1062,18 @@ function handlePrefetchPlaylist(pl: QqPlaylistSummary) {
 async function handleDirectPlayPlaylist(pl: QqPlaylistSummary) {
   if (playingPlaylistId.value) return
   playingPlaylistId.value = pl.id
-  banner.value = null
   try {
     const res = (await playPlaylistAction({
       id: pl.id,
       dirId: pl.dirId,
       isFavoriteDir: pl.isFavoriteDir,
     })) as { ok?: boolean; count?: number } | null
-    banner.value = {
-      kind: 'ok',
-      text: res?.count ? `已开始播放「${pl.name}」(${res.count} 首)` : `已开始播放「${pl.name}」`,
-    }
+    notify(
+      'success',
+      res?.count ? `已开始播放「${pl.name}」(${res.count} 首)` : `已开始播放「${pl.name}」`,
+    )
   } catch (err) {
-    banner.value = {
-      kind: 'err',
-      text: err instanceof Error ? err.message : String(err),
-    }
+    notify('error', err)
   } finally {
     if (playingPlaylistId.value === pl.id) {
       playingPlaylistId.value = null
@@ -1078,10 +1137,12 @@ async function fetchAndHydrateProfileCard(card: QqListeningProfileCard, force = 
     if (seq !== profileFetchSeq || activeProfileView.value?.cardId !== card.id) {
       return
     }
+    const errMsg = err instanceof Error ? err.message : String(err)
+    notify('error', errMsg)
     activeProfileView.value = {
       ...activeProfileView.value,
       loading: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: errMsg,
     }
   }
 }
@@ -1188,10 +1249,12 @@ async function fetchAndHydrateArtist(key: string, force = false) {
     }
   } catch (err) {
     if (seq !== exploreFetchSeq || !clientArtistView.value) return
+    const errMsg = err instanceof Error ? err.message : String(err)
+    notify('error', errMsg)
     clientArtistView.value = {
       ...clientArtistView.value,
       loading: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: errMsg,
     }
   }
 }
@@ -1233,10 +1296,12 @@ async function fetchAndHydrateAlbum(key: string, force = false) {
     }
   } catch (err) {
     if (seq !== exploreFetchSeq || !clientAlbumView.value) return
+    const errMsg = err instanceof Error ? err.message : String(err)
+    notify('error', errMsg)
     clientAlbumView.value = {
       ...clientAlbumView.value,
       loading: false,
-      error: err instanceof Error ? err.message : String(err),
+      error: errMsg,
     }
   }
 }
@@ -1523,7 +1588,7 @@ function openQqPlaylistInHost(pl: QqPlaylistSummary) {
     description: pl.description,
     dirId: pl.dirId,
     isFavoriteDir: pl.isFavoriteDir,
-  })
+  }).catch((err) => notify('error', err))
 }
 
 // =========================================================================
@@ -1543,13 +1608,13 @@ async function copyTextSafe(text: string, label: string) {
   try {
     if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
-      banner.value = { kind: 'ok', text: `已复制${label}` }
+      notify('success', `已复制${label}`)
       return
     }
   } catch {
     // Fallback below
   }
-  banner.value = { kind: 'ok', text: `${label}：${text}` }
+  notify('info', `${label}：${text}`)
 }
 
 function openLibraryPlaylistMenu(e: MouseEvent, pl: QqPlaylistSummary) {
@@ -1705,18 +1770,22 @@ function openTrackMenu(e: MouseEvent, track: HubSerializedTrack, list: HubSerial
           return { message: `已围绕「${snap?.seedTitle || track.title}」开启相似漫游` }
         }),
       like: () =>
-        runTask(async () => {
-          const res = await likeQqTrackAction({
-            songMid: track.id,
-            liked: true,
-            songId: track.songId,
-          })
-          playlistClientCache.delete('dir:201')
-          if (activeLibraryPlaylist.value?.isFavoriteDir) {
-            void fetchAndHydrateLibraryPlaylist(activeLibraryPlaylist.value, true)
-          }
-          return res
-        }),
+        runTask(
+          async () => {
+            const res = await likeQqTrackAction({
+              songMid: track.id,
+              liked: true,
+              songId: track.songId,
+            })
+            playlistClientCache.delete('dir:201')
+            if (activeLibraryPlaylist.value?.isFavoriteDir) {
+              void fetchAndHydrateLibraryPlaylist(activeLibraryPlaylist.value, true)
+            }
+            return res
+          },
+          undefined,
+          { suppressResultToast: true },
+        ),
       artist: () => {
         if (primaryArtist?.mid) {
           openArtist(primaryArtist.mid, { name: primaryArtist.name, direction: 'push' })
@@ -1770,14 +1839,12 @@ async function openPushModalDialog(prefillDirId?: number) {
 async function handleConfirmSyncLikes() {
   if (syncingLikes.value) return
   syncingLikes.value = true
-  banner.value = null
   try {
-    const res: any = await syncFavoritesAction({ removeStale: removeStaleLikes.value })
+    await syncFavoritesAction({ removeStale: removeStaleLikes.value })
     showSyncLikesModal.value = false
     playlistClientCache.delete('dir:201')
-    if (res?.message) banner.value = { kind: 'ok', text: String(res.message) }
   } catch (err) {
-    banner.value = { kind: 'err', text: err instanceof Error ? err.message : String(err) }
+    notify('error', err)
   } finally {
     syncingLikes.value = false
   }
@@ -1788,40 +1855,44 @@ async function handleConfirmPushToQq() {
     (p) => p.id === selectedLocalId.value,
   )
   if (!localItem) {
-    banner.value = { kind: 'err', text: '请先在左侧选择一个要推送的澜音歌单' }
+    notify('warning', '请先在左侧选择一个要推送的澜音歌单')
     return
   }
 
-  await runTask(async () => {
-    if (selectedQqTarget.value === '__new__') {
-      const targetName = (newQqPlaylistName.value.trim() || localItem.name).trim()
+  await runTask(
+    async () => {
+      if (selectedQqTarget.value === '__new__') {
+        const targetName = (newQqPlaylistName.value.trim() || localItem.name).trim()
+        const res = await pushPlaylistAction({
+          localPlaylistId: localItem.id,
+          localLocation: localItem.location,
+          createNewName: targetName,
+        })
+        showPushModal.value = false
+        newQqPlaylistName.value = ''
+        return res
+      }
+      const owned = ownedQqPlaylists.value.find((p) => String(p.dirId) === selectedQqTarget.value)
+      if (!owned?.dirId) {
+        throw new Error('请选择有效的目标 QQ音乐自建歌单')
+      }
       const res = await pushPlaylistAction({
         localPlaylistId: localItem.id,
         localLocation: localItem.location,
-        createNewName: targetName,
+        targetDirId: owned.dirId,
+        targetTid: /^\d+$/.test(owned.id) ? Number(owned.id) : 0,
+        targetName: owned.name,
       })
+      playlistClientCache.delete(playlistCacheKey(owned))
+      if (activeLibraryPlaylist.value && activeLibraryPlaylist.value.dirId === owned.dirId) {
+        void fetchAndHydrateLibraryPlaylist(activeLibraryPlaylist.value, true)
+      }
       showPushModal.value = false
-      newQqPlaylistName.value = ''
       return res
-    }
-    const owned = ownedQqPlaylists.value.find((p) => String(p.dirId) === selectedQqTarget.value)
-    if (!owned?.dirId) {
-      throw new Error('请选择有效的目标 QQ音乐自建歌单')
-    }
-    const res = await pushPlaylistAction({
-      localPlaylistId: localItem.id,
-      localLocation: localItem.location,
-      targetDirId: owned.dirId,
-      targetTid: /^\d+$/.test(owned.id) ? Number(owned.id) : 0,
-      targetName: owned.name,
-    })
-    playlistClientCache.delete(playlistCacheKey(owned))
-    if (activeLibraryPlaylist.value && activeLibraryPlaylist.value.dirId === owned.dirId) {
-      void fetchAndHydrateLibraryPlaylist(activeLibraryPlaylist.value, true)
-    }
-    showPushModal.value = false
-    return res
-  })
+    },
+    undefined,
+    { suppressResultToast: true },
+  )
 }
 
 async function handleConfirmCreatePlaylist() {
@@ -1856,6 +1927,34 @@ function toggleSetting(patch: Partial<PluginRuntimeSettings>) {
 // =========================================================================
 // Watchers & Lifecycle
 // =========================================================================
+
+watch(playlistLoadMoreRef, (sentinel) => {
+  if (loadMoreObserver) {
+    loadMoreObserver.disconnect()
+    loadMoreObserver = null
+  }
+  if (!sentinel || typeof IntersectionObserver === 'undefined') return
+  loadMoreObserver = new IntersectionObserver(
+    (entries) => {
+      const hit = entries.some((entry) => entry.isIntersecting)
+      if (hit && !activeLibraryPlaylist.value?.loadMoreError) {
+        void loadMorePlaylistTracks(false)
+      }
+    },
+    {
+      root: viewportRef.value,
+      rootMargin: '0px 0px 320px 0px',
+      threshold: 0,
+    },
+  )
+  loadMoreObserver.observe(sentinel)
+})
+
+watch(playlistTrackFilter, (q) => {
+  if (!q.trim()) {
+    void nextTick(() => checkAutoLoadMore())
+  }
+})
 
 function consumePendingExploreTarget(target = state.value?.pendingExploreTarget) {
   if (!target?.seq || target.seq <= lastHandledPendingSeq) return
@@ -2025,6 +2124,9 @@ onMounted(async () => {
           setViewportScrollInstant(savedTop)
         }
       }
+      if (nowVisible) {
+        checkAutoLoadMore()
+      }
     })
     viewportResizeObserver.observe(viewportRef.value)
   }
@@ -2041,8 +2143,8 @@ onMounted(async () => {
       currentTab.value = 'explore'
     }
     consumePendingExploreTarget(res?.pendingExploreTarget || state.value?.pendingExploreTarget)
-  } catch {
-    // Non-fatal
+  } catch (err) {
+    notify('error', err)
   } finally {
     scheduleNextPoll()
   }
@@ -2050,6 +2152,10 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   clearPollTimers()
+  if (loadMoreObserver) {
+    loadMoreObserver.disconnect()
+    loadMoreObserver = null
+  }
   if (viewportResizeObserver) {
     viewportResizeObserver.disconnect()
     viewportResizeObserver = null
@@ -2081,7 +2187,13 @@ onBeforeUnmount(() => {
           <div class="am-profile-meta">
             <div class="am-profile-name-row">
               <span class="am-profile-name">
-                {{ state.signedIn ? state.account?.nickname : 'QQ音乐' }}
+                {{
+                  state.signedIn
+                    ? state.account?.nickname
+                    : state.authExpired && state.authExpiredAccountName
+                      ? state.authExpiredAccountName
+                      : 'QQ音乐'
+                }}
               </span>
               <span
                 v-if="state.signedIn && state.account?.vipLevel === 'SVIP'"
@@ -2095,24 +2207,40 @@ onBeforeUnmount(() => {
               >
                 绿钻
               </span>
+              <span v-else-if="state.authExpired && !state.signedIn" class="am-badge gold">
+                登录已过期
+              </span>
             </div>
             <span class="am-profile-sub">
               {{
                 state.signedIn
                   ? `音乐号 ${state.account?.uin}`
-                  : '右上角账号菜单登录可同步歌单与会员曲库'
+                  : state.authExpired
+                    ? '登录凭据已失效，请点击右侧按钮重新扫码或输入 Cookie 登录'
+                    : '右上角账号菜单登录可同步歌单与会员曲库'
               }}
             </span>
           </div>
         </div>
 
         <div class="am-hub-nav-right">
+          <UiButton
+            v-if="state.authExpired && !state.signedIn"
+            variant="primary"
+            size="sm"
+            pill
+            :loading="reloginBusy"
+            @click="handleOpenRelogin"
+          >
+            <span>重新登录</span>
+          </UiButton>
+
           <button
             v-if="state.radio?.active"
             type="button"
             class="am-live-radio-pill"
             title="点击退出漫游并还原原队列"
-            @click="runTask(() => stopRadioAction({ restore: true }))"
+            @click="runTask(() => stopRadioAction({ restore: true }), undefined, { suppressResultToast: true })"
           >
             <span class="am-eq"><span /><span /><span /><span /></span>
             <span>漫游中 · 退出还原</span>
@@ -2139,16 +2267,6 @@ onBeforeUnmount(() => {
     </header>
 
     <div class="am-page-inner">
-      <!-- Feedback Banner -->
-      <Transition name="am-fade-slide">
-        <div v-if="banner" class="am-toast-bar" :class="banner.kind">
-          <span>{{ banner.text }}</span>
-          <button type="button" class="am-toast-close" @click="banner = null">
-            <X :size="14" />
-          </button>
-        </div>
-      </Transition>
-
       <Transition
         :name="tabTransitionName"
         mode="out-in"
@@ -2370,16 +2488,23 @@ onBeforeUnmount(() => {
 
               <div
                 v-if="activeLibraryPlaylist.nextCursor && !playlistTrackFilter.trim()"
+                ref="playlistLoadMoreRef"
                 class="am-playlist-load-more"
               >
+                <div v-if="activeLibraryPlaylist.loadingMore" class="am-load-more-status">
+                  <RefreshCw :size="13.5" class="am-spin" />
+                  <span>正在自动加载更多曲目…</span>
+                </div>
                 <UiButton
+                  v-else
                   variant="secondary"
                   size="sm"
                   pill
-                  :loading="activeLibraryPlaylist.loadingMore"
-                  @click="loadMorePlaylistTracks"
+                  @click="loadMorePlaylistTracks(true)"
                 >
-                  <span>加载更多曲目</span>
+                  <span>
+                    {{ activeLibraryPlaylist.loadMoreError ? '加载失败，点击重试' : '继续加载更多曲目' }}
+                  </span>
                 </UiButton>
               </div>
             </div>
@@ -2490,12 +2615,38 @@ onBeforeUnmount(() => {
 
               <div v-else class="am-empty-box">
                 <Heart :size="36" />
-                <h3>连接你的 QQ音乐个人曲库</h3>
+                <h3>
+                  {{
+                    state.authExpired
+                      ? `QQ音乐账号${state.authExpiredAccountName ? `「${state.authExpiredAccountName}」` : ''}登录已过期`
+                      : '连接你的 QQ音乐个人曲库'
+                  }}
+                </h3>
                 <p>
-                  点击澜音右上角账号菜单添加「QQ音乐账号」（支持手机 QQ、微信扫码及 Cookie），即可在此浏览并双向同步你的「我喜欢」与全部歌单。
+                  {{
+                    state.authExpired
+                      ? '当前登录及自动续期令牌已过期。点击下方「立即重新登录」即可扫码或粘贴 Cookie 原地恢复你的「我喜欢」与全部个人歌单。'
+                      : '点击澜音右上角账号菜单添加「QQ音乐账号」（支持手机 QQ、微信扫码及 Cookie），即可在此浏览并双向同步你的「我喜欢」与全部歌单。'
+                  }}
                 </p>
-                <div style="display: flex; gap: 10px; margin-top: 6px">
-                  <UiButton variant="primary" size="md" pill @click="openImportDialog()">
+                <div style="display: flex; gap: 10px; margin-top: 6px; flex-wrap: wrap; justify-content: center">
+                  <UiButton
+                    v-if="state.authExpired"
+                    variant="primary"
+                    size="md"
+                    pill
+                    :loading="reloginBusy"
+                    @click="handleOpenRelogin"
+                  >
+                    <RefreshCw v-if="!reloginBusy" :size="14" />
+                    <span>立即重新登录</span>
+                  </UiButton>
+                  <UiButton
+                    :variant="state.authExpired ? 'secondary' : 'primary'"
+                    size="md"
+                    pill
+                    @click="openImportDialog()"
+                  >
                     <Link2 :size="14" />
                     <span>免登录导入公开歌单链接</span>
                   </UiButton>
@@ -3238,14 +3389,34 @@ onBeforeUnmount(() => {
               </div>
 
               <!-- Not Signed In Empty State -->
-              <div v-if="!state.signedIn" class="am-empty-card" style="margin-top: 16px">
-                <div class="am-empty-icon">
-                  <BarChart3 :size="24" />
-                </div>
-                <div class="am-empty-title">登录 QQ音乐查看听歌报告与时长</div>
-                <div class="am-empty-desc">
-                  请从澜音右上角账号菜单登录 QQ音乐账号，即可实时同步听歌时长、浏览音力值与专属听歌报告。
-                </div>
+              <div v-if="!state.signedIn" class="am-empty-box" style="margin-top: 18px">
+                <BarChart3 :size="34" />
+                <h3>
+                  {{
+                    state.authExpired
+                      ? `QQ音乐账号${state.authExpiredAccountName ? `「${state.authExpiredAccountName}」` : ''}登录已过期`
+                      : '登录 QQ音乐查看听歌报告与时长'
+                  }}
+                </h3>
+                <p>
+                  {{
+                    state.authExpired
+                      ? '自动续期令牌已过期，重新登录后即可继续实时同步听歌时长、音力值与专属听歌报告。'
+                      : '请从澜音右上角账号菜单登录 QQ音乐账号，即可实时同步听歌时长、浏览音力值与专属听歌报告。'
+                  }}
+                </p>
+                <UiButton
+                  v-if="state.authExpired"
+                  variant="primary"
+                  size="md"
+                  pill
+                  :loading="reloginBusy"
+                  style="margin-top: 6px"
+                  @click="handleOpenRelogin"
+                >
+                  <RefreshCw v-if="!reloginBusy" :size="14" />
+                  <span>立即重新登录</span>
+                </UiButton>
               </div>
 
               <template v-else>
@@ -3756,6 +3927,10 @@ onBeforeUnmount(() => {
   position: sticky;
   top: 0;
   z-index: 20;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
   background: var(--am-header-glass);
   backdrop-filter: blur(22px) saturate(180%);
   -webkit-backdrop-filter: blur(22px) saturate(180%);
@@ -3855,38 +4030,12 @@ onBeforeUnmount(() => {
   transform: scale(1.02);
 }
 
-.am-toast-bar {
-  margin-top: 14px;
-  padding: 10px 14px;
-  border-radius: 10px;
-  font-size: 12.5px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-
-.am-toast-bar.ok {
-  background: var(--am-accent-soft);
-  color: var(--am-accent);
-}
-
-.am-toast-bar.err {
-  background: var(--am-danger-soft);
-  color: var(--am-danger);
-}
-
-.am-toast-close {
-  border: 0;
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  padding: 2px;
-  display: flex;
-}
-
 .am-tab-body {
   padding-top: 18px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: clip;
 }
 
 /* Tab 1: My Library Toolbar */
@@ -4605,6 +4754,9 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  flex-wrap: wrap;
+  min-width: 0;
+  max-width: 100%;
   padding: 13px 16px;
   border-radius: 14px;
   border: 1px solid var(--am-border);
@@ -4616,6 +4768,7 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   gap: 11px;
   min-width: 0;
+  flex: 1 1 240px;
 }
 
 .am-scrobble-dot {
@@ -4664,15 +4817,20 @@ onBeforeUnmount(() => {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
-@media (max-width: 580px) {
+@media (max-width: 720px) {
   .am-replay-bento {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 .am-replay-card {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   padding: 15px 16px;
   border-radius: 14px;
   border: 1px solid var(--am-border);
@@ -4692,6 +4850,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
   font-size: 11.5px;
   font-weight: 590;
   color: var(--am-fg-secondary);
@@ -4702,14 +4861,19 @@ onBeforeUnmount(() => {
 }
 
 .am-replay-value {
+  min-width: 0;
   font-size: 21px;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: var(--am-fg);
   line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .am-replay-meta {
+  min-width: 0;
   font-size: 11.5px;
   line-height: 1.4;
   color: var(--am-fg-muted);
@@ -4717,6 +4881,9 @@ onBeforeUnmount(() => {
 
 .am-replay-chart-card {
   margin-top: 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: clip;
   padding: 15px 16px 13px;
   border-radius: 14px;
   border: 1px solid var(--am-border);
@@ -4727,6 +4894,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
   margin-bottom: 12px;
 }
 
@@ -4747,6 +4916,9 @@ onBeforeUnmount(() => {
   grid-auto-columns: minmax(0, 1fr);
   gap: 8px;
   align-items: end;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .am-replay-bar-col {
@@ -4806,6 +4978,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 11px;
+  min-width: 0;
   padding: 10px 12px;
   border-radius: 12px;
   border: 1px solid var(--am-border);
@@ -4968,7 +5141,29 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: center;
-  padding: 16px 0 6px;
+  padding: 16px 0 8px;
+  min-height: 44px;
+}
+
+.am-load-more-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.2px;
+  color: var(--am-fg-secondary);
+}
+
+.am-spin {
+  animation: am-spin-kf 0.9s linear infinite;
+}
+
+@keyframes am-spin-kf {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 .am-sync-chip {
