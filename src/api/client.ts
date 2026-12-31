@@ -68,6 +68,8 @@ export interface RpcCallOptions {
   skipPermissionPrompt?: boolean
   /** True only during pre-login Cookie verification before credentials are stored in Vault */
   preLoginVerify?: boolean
+  /** When true, return raw auth-expiry codes instead of throwing QqApiError('AUTH_EXPIRED') */
+  ignoreAuthExpiry?: boolean
 }
 
 const STORAGE_DEVICE_IDS_KEY = 'tx.deviceIds.v1'
@@ -397,8 +399,16 @@ export class QqMusicClient {
       ? `${MUSICS_URL}?_=${Date.now()}&sign=${encodeURIComponent(zzcSign(bodyText))}`
       : MUSICU_URL
 
+    // Use Host Vault credential for initial un-rotated `u.y.qq.com` sessions, and switch to live
+    // `session.musickey` Cookie whenever the session has been rotated/renewed or overridden in-place
+    // (`ensurePermission` above strictly enforces `tx.credential` in both modes).
+    const isSessionRotated = Boolean(
+      session?.cookieOverridden ||
+        session?.lastRefreshAt ||
+        (session?.credentialId && credential?.id && session.credentialId !== credential.id),
+    )
     const useVaultCredential = Boolean(
-      credential?.kind === 'credential' && !session?.cookieOverridden && !options.preLoginVerify,
+      credential?.kind === 'credential' && !isSessionRotated && !options.preLoginVerify,
     )
     const authMode = useVaultCredential
       ? 'vault'
@@ -488,6 +498,9 @@ export class QqMusicClient {
 
       const globalCode = Number(parsed.code ?? 0)
       if (AUTH_EXPIRED_CODES.has(globalCode)) {
+        if (options.ignoreAuthExpiry) {
+          return calls.map((_, idx) => parsed[`req_${idx}`] ?? { code: globalCode, data: {} })
+        }
         this.ctx.log?.warn?.('[rpc] QQ音乐网关返回登录过期状态码', {
           calls: callNames,
           platform,
@@ -532,7 +545,7 @@ export class QqMusicClient {
         const sub = parsed[`req_${idx}`] ?? (calls.length === 1 ? parsed.req : undefined)
         const subCode = Number(sub?.code ?? 0)
         subCodes[callNames[idx]] = subCode
-        if (AUTH_EXPIRED_CODES.has(subCode)) {
+        if (AUTH_EXPIRED_CODES.has(subCode) && !options.ignoreAuthExpiry) {
           this.ctx.log?.warn?.('[rpc] QQ音乐子接口返回登录凭据失效状态码', {
             call: callNames[idx],
             platform,

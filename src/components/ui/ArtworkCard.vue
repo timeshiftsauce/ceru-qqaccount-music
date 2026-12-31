@@ -359,4 +359,19 @@ function handlePlayClick() {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+@media (hover: none), (pointer: coarse), (max-width: 680px) {
+  .am-art-top-actions {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  .am-art-play {
+    opacity: 1;
+    transform: scale(1);
+    width: 32px;
+    height: 32px;
+    left: 8px;
+    bottom: 8px;
+  }
+}
 </style>

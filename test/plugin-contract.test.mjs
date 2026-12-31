@@ -495,7 +495,7 @@ test('1. Artifact & Manifest: strict tx provider/account IDs, Vue views, AI tool
   try {
     const snap = harness.core.snapshot()
     assert.equal(snap.manifest.id, 'ceru.qq-account')
-    assert.equal(snap.manifest.version, '1.0.6')
+    assert.equal(snap.manifest.version, '1.0.7')
     assert.equal(snap.manifest.manifestVersion, 3)
 
     // Strict user requirement: platform/provider ID must be `tx`, NEVER `qq` or `QQMusic`
@@ -2765,6 +2765,257 @@ test('10. v1.0.6 Regression: Proactive & Reactive Token Renewal, Irrecoverable E
     assert.equal(profileRenew.id, profile1.id, 'renew:<id> must preserve boundPlatformId verbatim')
   } finally {
     await legacyHarness.dispose()
+  }
+})
+
+test('11. v1.0.7 Regression: Anti-False-Drop Auth Survival (Post-Renewal Sub-RPC 1000, Proactive Liveness Fallback, Cookie-Only Sub-RPC Survival, WeChat Liveness & Mobile Responsive CSS)', async () => {
+  const code = await readFile(ARTIFACT_PATH, 'utf8')
+
+  // 11A. Verify mobile responsive contract across styles and components
+  const [baseCss, hubVue, tabsVue, ctxMenuVue] = await Promise.all([
+    readFile(join(__dirname, '../src/styles/apple-shadcn.css'), 'utf8'),
+    readFile(join(__dirname, '../src/views/MusicHubDrawer.vue'), 'utf8'),
+    readFile(join(__dirname, '../src/components/ui/UiTabs.vue'), 'utf8'),
+    readFile(join(__dirname, '../src/components/ui/UiContextMenu.vue'), 'utf8'),
+  ])
+  assert.match(baseCss, /margin-left:\s*0;\s*margin-right:\s*0/, 'Mobile must reset -2rem home-bleed margin')
+  assert.match(hubVue, /isMobileLayout/, 'MusicHubDrawer must track container width via ResizeObserver')
+  assert.match(hubVue, /am-hub-top-row/, 'MusicHubDrawer must use compact 2-row mobile sticky header')
+  assert.match(tabsVue, /\.ui-tabs\.block/, 'UiTabs must support equal-flex block mode on mobile')
+  assert.match(ctxMenuVue, /safe-area-inset-bottom/, 'UiContextMenu must render safe-area bottom action sheet on mobile')
+
+  // 11B. Scenario 1: `refreshSession` SUCCEEDS, but a restricted downstream sub-RPC still returns `code=1000`
+  // (`withAuthRetry` try-catch scoping bug fix) + Listening Report partial `1000` degradation
+  let loginRenewCalls = 0
+  const qrSession = {
+    connectionId: 'conn-107-qr',
+    credentialId: 'cred-107-qr',
+    boundPlatformId: '30309999#conn-107',
+    uin: '30309999',
+    musickey: 'W_X_VALID_WECHAT_KEY_1',
+    refreshKey: 'RK_WX_107',
+    refreshToken: 'RT_WX_107',
+    openid: 'WX_OPENID_107',
+    loginType: 1,
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 120,
+    keyExpiresIn: 259200,
+    nickname: '微信音乐迷',
+    vipLevel: 'SVIP',
+    cookieOverridden: false,
+    updatedAt: Date.now(),
+  }
+
+  let alwaysFailProfileDetail1000 = true
+  let failProactiveRefreshWith20272 = false
+
+  const survivalHarness = await createPluginHarness(
+    code,
+    {},
+    {
+      initialAccountConnection: { connectionId: 'conn-107-qr', expired: false },
+      initialVault: [['conn-107-qr', { kind: 'credential', id: 'cred-107-qr' }]],
+      initialStorage: [['tx.sessions.v1', { list: [qrSession] }]],
+      httpHandler: async (req) => {
+        if (!req.url.includes('u.y.qq.com/cgi-bin/music')) return null
+        const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+        const cookieHdr = String(req.headers?.Cookie || '')
+        if (loginRenewCalls > 0) {
+          // Once `refreshSession` has rotated `musickey`, stale Vault credential must NEVER shadow the rotated key!
+          assert.equal(req.credential, undefined, 'Rotated session must send live Cookie instead of frozen Vault credential')
+          assert.match(cookieHdr, /qm_keyst=W_X_RENEWED_KEY_/)
+        }
+
+        const out = { code: 0 }
+        for (const [reqKey, item] of Object.entries(parsed || {})) {
+          if (!reqKey.startsWith('req_') || !item || typeof item !== 'object') continue
+          const { module: mod, method } = item
+
+          if (mod === 'music.login.LoginServer' && method === 'Login') {
+            loginRenewCalls++
+            if (failProactiveRefreshWith20272) {
+              out[reqKey] = { code: 20272, data: {} }
+            } else {
+              out[reqKey] = {
+                code: 0,
+                data: {
+                  str_musicid: '30309999',
+                  musickey: `W_X_RENEWED_KEY_${loginRenewCalls}`,
+                  refresh_key: `RK_WX_ROTATED_${loginRenewCalls}`,
+                  loginType: 1,
+                  keyExpiresIn: 259200,
+                  musickeyCreateTime: Math.floor(Date.now() / 1000),
+                },
+              }
+            }
+            continue
+          }
+
+          if (mod === 'music.UserInfo.userInfoServer' && method === 'GetLoginUserInfo') {
+            out[reqKey] = {
+              code: 0,
+              data: { info: { nick: '微信音乐迷', logo: '' } },
+            }
+            continue
+          }
+
+          // Simulate WeChat `vip_login_base` returning `identity.login = 1` with omitted `userinfo.uin`
+          if (mod === 'VipLogin.VipLoginInter' && method === 'vip_login_base') {
+            out[reqKey] = {
+              code: 0,
+              data: { identity: { login: 1, vip: 1, HugeVip: 1 }, userinfo: { vip: 1 } },
+            }
+            continue
+          }
+
+          // Simulate `UserMusicProfileSvr` returning `code: 1000` even for valid renewed sessions!
+          if (mod === 'music.individuation.UserMusicProfileSvr') {
+            if (alwaysFailProfileDetail1000) {
+              out[reqKey] = { code: 1000, data: {} }
+              continue
+            }
+          }
+
+          if (mod === 'music.soundPower.SoundPowerSvr' && method === 'QueryLevelDetailPage') {
+            out[reqKey] = {
+              code: 0,
+              data: { todayLT: 1860, powerInfo: { name: 'S6', value: 820 } },
+            }
+            continue
+          }
+
+          if (mod === 'music.musichallSong.RecentPlayList' && method === 'GetRecentPlayList') {
+            out[reqKey] = { code: 0, data: { songlist: [] } }
+            continue
+          }
+
+          if (mod === 'music.musicasset.PlaylistBaseRead' && method === 'GetPlaylistByUin') {
+            out[reqKey] = {
+              code: 0,
+              data: { v_playlist: [{ dirId: 201, tid: 9101, dirName: '我喜欢', songNum: 22 }] },
+            }
+            continue
+          }
+
+          // Simulate `CgiGetPlaylistFavInfo` returning `1000` due to missing `encryptUin` while `GetPlaylistByUin` succeeded
+          if (mod === 'music.musicasset.PlaylistFavRead' && method === 'CgiGetPlaylistFavInfo') {
+            out[reqKey] = { code: 1000, data: {} }
+            continue
+          }
+
+          out[reqKey] = { code: 0, data: {} }
+        }
+        return { status: 200, headers: {}, body: out }
+      },
+    },
+  )
+
+  try {
+    // 1. `validate` on WeChat session where `vip_login_base` omits `userinfo.uin` must pass and NOT expire!
+    const validRes = await survivalHarness.sandbox.invoke(
+      'account',
+      'tx',
+      'validate',
+      [{ id: 'conn-107-qr', credential: { kind: 'credential', id: 'cred-107-qr' } }],
+      new AbortController().signal,
+      'op-validate-wx',
+    )
+    assert.deepEqual(validRes, { valid: true })
+
+    // 2. `hub.state` on `library` tab with `CgiGetPlaylistFavInfo` returning `1000` + `report` tab with `UserMusicProfileSvr` returning `1000`
+    // must degrade gracefully WITHOUT triggering reactive logout!
+    const hubReport = await survivalHarness.core.invokeAction('hub.state', {
+      activeTab: 'report',
+      force: true,
+    })
+    assert.equal(hubReport.signedIn, true, 'Partial sub-service 1000 must not drop valid login')
+    assert.equal(hubReport.authExpired, false)
+    assert.equal(hubReport.listeningReport?.todayListenSeconds, 1860)
+    assert.equal(hubReport.qqPlaylists[0]?.trackCount, 22)
+
+    // 3. Direct call to `hub.fetchProfileCard` hits `UserMusicProfileSvr.GetUserMusicProfileDetail` (`code=1000`),
+    // triggers `refreshSession` (succeeds!), retries `GetUserMusicProfileDetail` (still `code=1000`).
+    // Must reject the card call WITHOUT marking the freshly renewed session expired!
+    await assert.rejects(() =>
+      survivalHarness.core.invokeAction('hub.fetchProfileCard', {
+        cardId: '0:0:99',
+        card: { id: '0:0:99', cmd: 99, tjReport: '', title: '受限榜单', subtitle: '' },
+      }),
+    )
+    assert.equal(loginRenewCalls, 1, 'Must attempt reactive refresh once')
+    const hubAfterSubFail = await survivalHarness.core.invokeAction('hub.state', {
+      activeTab: 'library',
+      force: true,
+    })
+    assert.equal(
+      hubAfterSubFail.signedIn,
+      true,
+      'Freshly renewed session must SURVIVE even when retried sub-RPC still returns code=1000',
+    )
+    assert.equal(hubAfterSubFail.authExpired, false)
+    assert.equal(survivalHarness.openedPages.includes('login'), false)
+  } finally {
+    await survivalHarness.dispose()
+  }
+
+  // 11C. Scenario 2: Proactive 8h renewal fails (`20272`), AND pure Cookie session (`no refreshKey`) hits sub-RPC `1000`,
+  // while `GetLoginUserInfo` confirms `musickey` itself is still alive -> BOTH must preserve `signedIn: true`!
+  failProactiveRefreshWith20272 = true
+  const cookieWithIncompleteRefreshSession = {
+    ...qrSession,
+    connectionId: 'conn-107-cookie',
+    musickey: 'W_X_COOKIE_STILL_ALIVE_72H',
+    refreshKey: '', // Pure Cookie session without refresh_key
+    musickeyCreateTime: Math.floor(Date.now() / 1000) - 10 * 3600,
+  }
+
+  const cookieSurvivalHarness = await createPluginHarness(
+    code,
+    {},
+    {
+      initialAccountConnection: { connectionId: 'conn-107-cookie', expired: false },
+      initialVault: [['conn-107-cookie', { kind: 'credential', id: 'cred-107-cookie' }]],
+      initialStorage: [['tx.sessions.v1', { list: [cookieWithIncompleteRefreshSession] }]],
+      httpHandler: async (req) => {
+        if (!req.url.includes('u.y.qq.com/cgi-bin/music')) return null
+        const parsed = typeof req.body === 'string' ? JSON.parse(req.body) : req.body
+        const out = { code: 0 }
+        for (const [reqKey, item] of Object.entries(parsed || {})) {
+          if (!reqKey.startsWith('req_') || !item || typeof item !== 'object') continue
+          if (item.module === 'music.individuation.UserMusicProfileSvr') {
+            out[reqKey] = { code: 1000, data: {} }
+          } else if (item.module === 'music.UserInfo.userInfoServer' && item.method === 'GetLoginUserInfo') {
+            out[reqKey] = { code: 0, data: { info: { nick: '纯Cookie存活用户' } } }
+          } else if (item.module === 'music.musicasset.PlaylistBaseRead') {
+            out[reqKey] = {
+              code: 0,
+              data: { v_playlist: [{ dirId: 201, tid: 9201, dirName: '我喜欢', songNum: 64 }] },
+            }
+          } else {
+            out[reqKey] = { code: 0, data: {} }
+          }
+        }
+        return { status: 200, headers: {}, body: out }
+      },
+    },
+  )
+
+  try {
+    await assert.rejects(() =>
+      cookieSurvivalHarness.core.invokeAction('hub.fetchProfileCard', {
+        cardId: '0:0:88',
+        card: { id: '0:0:88', cmd: 88, tjReport: '', title: '受限档案', subtitle: '' },
+      }),
+    )
+    const cookieHub = await cookieSurvivalHarness.core.invokeAction('hub.state', {
+      activeTab: 'library',
+      force: true,
+    })
+    assert.equal(cookieHub.signedIn, true, 'Live pure-Cookie session must survive non-core sub-RPC 1000')
+    assert.equal(cookieHub.authExpired, false)
+    assert.equal(cookieHub.qqPlaylists[0]?.trackCount, 64)
+    assert.equal(cookieSurvivalHarness.openedPages.includes('login'), false)
+  } finally {
+    await cookieSurvivalHarness.dispose()
   }
 })
 

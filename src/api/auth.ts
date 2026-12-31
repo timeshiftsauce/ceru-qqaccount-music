@@ -165,7 +165,8 @@ export function parseUserCookieInput(rawInput: string): QqSessionRecord {
 }
 
 const TRANSIENT_REFRESH_BACKOFF_MS = 5 * 60_000
-const DEFAULT_MAX_PROACTIVE_REFRESH_SEC = 12 * 3600 // Renew every 12h well ahead of Tencent's ~24h Q_H_L_ cliff
+const PROACTIVE_ALIVE_FALLBACK_BACKOFF_MS = 60 * 60_000
+const DEFAULT_MAX_PROACTIVE_REFRESH_SEC = 8 * 3600 // Renew every 8h well ahead of Tencent's ~24h Q_H_L_ / W_X_ cliff
 
 export class QqAuthManager {
   private sessionsByConnection = new Map<string, QqSessionRecord>()
@@ -173,7 +174,7 @@ export class QqAuthManager {
   private pendingAdoptedSessions: QqSessionRecord[] = []
   private storageLoaded = false
   private refreshingTasks = new Map<string, Promise<QqSessionRecord>>()
-  private lastTransientRefreshFailAt = new Map<string, number>()
+  private refreshBackoffUntil = new Map<string, number>()
   private onAuthExpiredHandler?: (notice: AuthExpiryNotice) => Promise<void> | void
   private onSessionRefreshedHandler?: (session: QqSessionRecord) => Promise<void> | void
 
@@ -317,7 +318,7 @@ export class QqAuthManager {
       }
       this.sessionsByConnection.set(current.connectionId, next)
       this.sessionsByUin.set(next.uin, next)
-      this.lastTransientRefreshFailAt.delete(current.connectionId)
+      this.refreshBackoffUntil.delete(current.connectionId)
       await this.persistSessions()
       this.ctx.log?.info?.('[auth] 弹窗内重新登录成功，已原地恢复当前 QQ音乐连接会话', {
         connectionId: current.connectionId,
@@ -436,7 +437,7 @@ export class QqAuthManager {
     }
     this.sessionsByConnection.set(connectionId, enriched)
     this.sessionsByUin.set(enriched.uin, enriched)
-    this.lastTransientRefreshFailAt.delete(connectionId)
+    this.refreshBackoffUntil.delete(connectionId)
     await this.persistSessions()
 
     this.ctx.log?.info?.('[auth] QQ音乐账号绑定完成', {
@@ -603,8 +604,8 @@ export class QqAuthManager {
   private shouldProactivelyRefresh(session: QqSessionRecord): boolean {
     if (!session.refreshKey || !session.musickey || session.authExpired) return false
     const key = session.connectionId || session.uin
-    const lastTransientFail = this.lastTransientRefreshFailAt.get(key) || 0
-    if (Date.now() - lastTransientFail < TRANSIENT_REFRESH_BACKOFF_MS) return false
+    const backoffUntil = this.refreshBackoffUntil.get(key) || 0
+    if (Date.now() < backoffUntil) return false
     const { ageSec, refreshAfterSec } = this.getTokenAgeAndWindow(session)
     return ageSec >= refreshAfterSec
   }
@@ -612,6 +613,9 @@ export class QqAuthManager {
   /**
    * Resolves the active (or `operation.connectionId`-scoped) account context and performs
    * proactive `refresh_key` renewal when `musickey` reaches its renewal window.
+   *
+   * If proactive renewal fails while `musickey` itself still has remaining valid life,
+   * probes `probeSessionAliveStatus` before ever marking the session expired!
    */
   async getAuthContext(
     operation: OperationContext,
@@ -651,14 +655,33 @@ export class QqAuthManager {
         )
       } catch (err) {
         if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+          const aliveStatus = await this.probeSessionAliveStatus(session, credential, operation, {
+            silentPermission: true,
+            timeoutMs: 4200,
+          })
+          if (aliveStatus !== 'expired') {
+            this.refreshBackoffUntil.set(
+              targetConnId,
+              Date.now() + PROACTIVE_ALIVE_FALLBACK_BACKOFF_MS,
+            )
+            this.ctx.log?.warn?.(
+              '[auth] 主动续期未通过，但当前 musickey 探活仍有效，保留登录态并延后重试',
+              {
+                uin: session.uin,
+                aliveStatus,
+                upstreamCode: err.upstreamCode ?? null,
+              },
+            )
+            return { session, credential }
+          }
           await this.handleIrrecoverableAuthExpiry(session, credential, {
-            reason: `主动续期时 refresh_key 已失效: ${err.message}`,
+            reason: `主动续期时 musickey 与 refresh_key 均已失效: ${err.message}`,
             upstreamCode: err.upstreamCode,
           })
           if (options?.required) throw err
           return { session: null, credential: null }
         }
-        this.lastTransientRefreshFailAt.set(targetConnId, Date.now())
+        this.refreshBackoffUntil.set(targetConnId, Date.now() + TRANSIENT_REFRESH_BACKOFF_MS)
       }
     }
 
@@ -697,6 +720,9 @@ export class QqAuthManager {
 
     const task = (async () => {
       const cleanUin = String(session.uin).replace(/^o+/i, '').trim()
+      const parsedNumericId = Number(cleanUin)
+      const safeMusicId =
+        Number.isSafeInteger(parsedNumericId) && parsedNumericId > 0 ? parsedNumericId : 0
       const param =
         session.loginType === 1
           ? {
@@ -713,7 +739,7 @@ export class QqAuthManager {
               access_token: session.accessToken || '',
               refresh_token: session.refreshToken || '',
               expired_in: Number(session.expiredAt) || 0,
-              musicid: Number(cleanUin) || 0,
+              musicid: safeMusicId,
               str_musicid: cleanUin,
               musickey: session.musickey,
               refresh_key: session.refreshKey,
@@ -735,9 +761,38 @@ export class QqAuthManager {
             session: { ...session, cookieOverridden: true },
             credential: null,
             operation,
+            ignoreAuthExpiry: true,
             permissionContext: '自动续期 QQ音乐登录凭据',
           },
         )
+        const firstCode = Number(sub?.code ?? -1)
+        // Cookie-imported sessions with `qm_refresh_key` may lack mobile OAuth `openid`/`access_token`;
+        // retry once via `platform: 'web'` if Android LoginServer rejects parameter mode (`1002` / `20272`).
+        if ((firstCode === 1002 || firstCode === 20272) && !session.openid) {
+          ;[sub] = await this.client.batchRpc(
+            [
+              {
+                module: 'music.login.LoginServer',
+                method: 'Login',
+                param: {
+                  musicid: safeMusicId,
+                  str_musicid: cleanUin,
+                  musickey: session.musickey,
+                  refresh_key: session.refreshKey,
+                  loginMode: 2,
+                },
+              },
+            ],
+            {
+              platform: 'web',
+              session: { ...session, cookieOverridden: true },
+              credential: null,
+              operation,
+              ignoreAuthExpiry: true,
+              permissionContext: '自动续期 QQ音乐网页登录凭据',
+            },
+          )
+        }
       } catch (err) {
         this.ctx.log?.warn?.('[auth] QQ音乐令牌续期请求异常', {
           uin: session.uin,
@@ -753,8 +808,9 @@ export class QqAuthManager {
       const subCode = Number(sub?.code ?? -1)
       const data = sub?.data ?? sub
       if (subCode !== 0) {
-        // Map LoginServer auth/parameter/restriction failure codes to irrecoverable AUTH_EXPIRED
-        const irrecoverableCodes = new Set([1000, 1002, 20261, 20272, 20274, 20277, 20278, 20279, 20450, 104400, 104401])
+        const irrecoverableCodes = new Set([
+          1000, 1002, 20261, 20272, 20274, 20277, 20278, 20279, 20450, 104400, 104401,
+        ])
         const errCode: QqApiError['code'] = irrecoverableCodes.has(subCode)
           ? 'AUTH_EXPIRED'
           : 'NETWORK_ERROR'
@@ -804,8 +860,9 @@ export class QqAuthManager {
       }
       if (next.connectionId) {
         this.sessionsByConnection.set(next.connectionId, next)
-        this.lastTransientRefreshFailAt.delete(next.connectionId)
+        this.refreshBackoffUntil.delete(next.connectionId)
       }
+      this.refreshBackoffUntil.delete(next.uin)
       this.sessionsByUin.set(next.uin, next)
       await this.persistSessions()
 
@@ -873,9 +930,105 @@ export class QqAuthManager {
   }
 
   /**
+   * Non-throwing liveness probe (`'alive' | 'expired' | 'unknown'`) against QQ Music's core account
+   * identity services (`GetLoginUserInfo` + `vip_login_base` with `ignoreAuthExpiry: true`).
+   *
+   * - Never mistakes WeChat (`W_X`) `vip_login_base` responses where `identity.login === 1` but
+   *   `userinfo.uin` is omitted for expired sessions.
+   * - Never marks transient network/5xx/rate-limit errors as `'expired'`.
+   */
+  async probeSessionAliveStatus(
+    session: QqSessionRecord | null,
+    credential: CredentialRef | null,
+    operation: OperationContext,
+    options?: { silentPermission?: boolean; timeoutMs?: number },
+  ): Promise<'alive' | 'expired' | 'unknown'> {
+    const timeoutMs = options?.timeoutMs ?? 4500
+    const silent = Boolean(options?.silentPermission)
+    const expiredCodes = new Set([1000, 1002, 104400, 104401])
+
+    try {
+      if (session?.musickey) {
+        const [userSub] = await this.client.batchRpc(
+          [
+            {
+              module: 'music.UserInfo.userInfoServer',
+              method: 'GetLoginUserInfo',
+              param: {},
+            },
+          ],
+          {
+            platform: 'android',
+            session,
+            credential,
+            operation,
+            timeoutMs,
+            ignoreAuthExpiry: true,
+            silentPermissionToast: silent,
+            skipPermissionPrompt: silent,
+          },
+        )
+        const subCode = Number(userSub?.code ?? -1)
+        if (expiredCodes.has(subCode)) {
+          return 'expired'
+        }
+        const userData = userSub?.data
+        if (subCode === 0 && userData && typeof userData === 'object' && Object.keys(userData).length > 0) {
+          session.lastVerifiedAt = Date.now()
+          return 'alive'
+        }
+      }
+
+      const [vipSub] = await this.client.batchRpc(
+        [
+          {
+            module: 'VipLogin.VipLoginInter',
+            method: 'vip_login_base',
+            param: {},
+          },
+        ],
+        {
+          platform: 'web',
+          session,
+          credential,
+          operation,
+          timeoutMs,
+          ignoreAuthExpiry: true,
+          silentPermissionToast: silent,
+          skipPermissionPrompt: silent,
+        },
+      )
+      const vipCode = Number(vipSub?.code ?? -1)
+      if (expiredCodes.has(vipCode)) {
+        return 'expired'
+      }
+      if (vipCode !== 0) {
+        return 'unknown'
+      }
+      const vipData = vipSub?.data ?? vipSub ?? {}
+      const vipUin = String(
+        vipData?.userinfo?.uin || vipData?.identity?.uin || vipData?.uin || '',
+      )
+        .replace(/^o+/i, '')
+        .trim()
+      const loginFlag = vipData?.identity?.login
+      const explicitlyLoggedOut =
+        loginFlag !== undefined && Number(loginFlag) === 0 && (!vipUin || vipUin === '0')
+      const missingAuthOnCredProbe = !session?.musickey && (!vipUin || vipUin === '0')
+      if (explicitlyLoggedOut || missingAuthOnCredProbe) {
+        return 'expired'
+      }
+      if (session) {
+        session.lastVerifiedAt = Date.now()
+      }
+      return 'alive'
+    } catch {
+      return 'unknown'
+    }
+  }
+
+  /**
    * Verifies that the session's `musickey` is genuinely accepted by QQ Music servers.
-   * Uses `music.UserInfo.userInfoServer.GetLoginUserInfo` (which returns `code=1000` on expired keys)
-   * and cross-checks `VipLogin.VipLoginInter.vip_login_base` (`uin != 0`) so expired tokens are never silently missed.
    */
   async verifySessionAlive(
     session: QqSessionRecord | null,
@@ -883,73 +1036,21 @@ export class QqAuthManager {
     operation: OperationContext,
     options?: { silentPermission?: boolean; timeoutMs?: number },
   ): Promise<void> {
-    const timeoutMs = options?.timeoutMs ?? 4500
-    const silent = Boolean(options?.silentPermission)
-
-    if (session?.musickey) {
-      const [userSub] = await this.client.batchRpc(
-        [
-          {
-            module: 'music.UserInfo.userInfoServer',
-            method: 'GetLoginUserInfo',
-            param: {},
-          },
-        ],
-        {
-          platform: 'android',
-          session,
-          credential,
-          operation,
-          timeoutMs,
-          silentPermissionToast: silent,
-          skipPermissionPrompt: silent,
-        },
-      )
-      const subCode = Number(userSub?.code ?? 0)
-      if (subCode === 1000 || subCode === 1002 || subCode === 104400 || subCode === 104401) {
-        throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录令牌已过期', subCode)
-      }
-      if (subCode === 0) {
-        session.lastVerifiedAt = Date.now()
-        return
-      }
-    }
-
-    const vipData = await this.client.rpc<any>(
-      {
-        module: 'VipLogin.VipLoginInter',
-        method: 'vip_login_base',
-        param: {},
-      },
-      {
-        platform: 'web',
-        session,
-        credential,
-        operation,
-        timeoutMs,
-        silentPermissionToast: silent,
-        skipPermissionPrompt: silent,
-      },
-    )
-    const vipUin = String(
-      vipData?.userinfo?.uin || vipData?.identity?.uin || vipData?.uin || '',
-    )
-      .replace(/^o+/i, '')
-      .trim()
-    const isLoggedOut =
-      Number(vipData?.identity?.login ?? 1) === 0 && (!vipUin || vipUin === '0')
-    if ((!vipUin || vipUin === '0') && (isLoggedOut || session?.uin)) {
-      throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录会话已失效 (uin=0)', 1000)
-    }
-    if (session) {
-      session.lastVerifiedAt = Date.now()
+    const status = await this.probeSessionAliveStatus(session, credential, operation, options)
+    if (status === 'expired') {
+      throw new QqApiError('AUTH_EXPIRED', 'QQ音乐登录会话已失效', 1000)
     }
   }
 
   /**
    * Executes an authenticated action and automatically retries once after silent `refresh_key` renewal
-   * if upstream returns `AUTH_EXPIRED`. If renewal also fails, triggers `handleIrrecoverableAuthExpiry`
-   * so the UI immediately exits ghost signed-in state and prompts the user to re-login.
+   * if upstream returns `AUTH_EXPIRED`.
+   *
+   * Critical anti-false-drop guarantees:
+   * 1. `refreshSession` is strictly isolated from the retried downstream `fn({ session: refreshed })` so
+   *    a feature-specific sub-RPC still returning `1000` NEVER destroys a freshly renewed valid session.
+   * 2. For Cookie-only sessions without `refreshKey`, probes `probeSessionAliveStatus` before ever calling
+   *    `handleIrrecoverableAuthExpiry`, so non-core endpoint quirks never log out a live Cookie session.
    */
   async withAuthRetry<T>(
     operation: OperationContext,
@@ -962,13 +1063,13 @@ export class QqAuthManager {
     } catch (error) {
       if (error instanceof QqApiError && error.code === 'AUTH_EXPIRED' && auth.session) {
         if (auth.session.refreshKey) {
+          let refreshed: QqSessionRecord
           try {
-            const refreshed = await this.refreshSession(
+            refreshed = await this.refreshSession(
               auth.session,
               operation,
               `reactive(upstreamCode=${error.upstreamCode ?? 'unknown'})`,
             )
-            return await fn({ session: refreshed, credential: null })
           } catch (refreshErr) {
             const isNetworkOnly =
               !(refreshErr instanceof QqApiError && refreshErr.code === 'AUTH_EXPIRED')
@@ -989,6 +1090,52 @@ export class QqAuthManager {
             }
             throw refreshErr
           }
+
+          // `refreshSession` succeeded: the user's global QQ Music session is now freshly renewed!
+          // If the specific downstream RPC still throws `AUTH_EXPIRED` (e.g. feature/region/endpoint restriction),
+          // keep the renewed session intact instead of falsely logging out the user.
+          try {
+            return await fn({ session: refreshed, credential: null })
+          } catch (postRefreshErr) {
+            if (
+              postRefreshErr instanceof QqApiError &&
+              postRefreshErr.code === 'AUTH_EXPIRED'
+            ) {
+              this.ctx.log?.warn?.(
+                '[auth] 令牌续期已成功，但单个子接口仍返回鉴权受限，保留新会话不触发掉线',
+                {
+                  uin: refreshed.uin,
+                  upstreamCode: postRefreshErr.upstreamCode ?? null,
+                },
+              )
+              if (!required) {
+                return await fn({ session: null, credential: null })
+              }
+            }
+            throw postRefreshErr
+          }
+        }
+
+        // Pure Cookie login (no `refresh_key`): verify core account liveness before expiring!
+        const aliveStatus = await this.probeSessionAliveStatus(
+          auth.session,
+          auth.credential,
+          operation,
+          { silentPermission: true, timeoutMs: 4200 },
+        )
+        if (aliveStatus !== 'expired') {
+          this.ctx.log?.warn?.(
+            '[auth] 子接口返回鉴权错误但核心账号探活仍有效，保留纯 Cookie 登录态',
+            {
+              uin: auth.session.uin,
+              aliveStatus,
+              upstreamCode: error.upstreamCode ?? null,
+            },
+          )
+          if (!required) {
+            return await fn({ session: null, credential: null })
+          }
+          throw error
         }
 
         await this.handleIrrecoverableAuthExpiry(auth.session, auth.credential, {
@@ -1031,12 +1178,26 @@ export class QqAuthManager {
         return
       } catch (err) {
         if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
+          const aliveStatus = await this.probeSessionAliveStatus(session, credential, operation, {
+            silentPermission: true,
+            timeoutMs: 4500,
+          })
+          if (aliveStatus !== 'expired') {
+            this.refreshBackoffUntil.set(
+              current.connectionId,
+              Date.now() + PROACTIVE_ALIVE_FALLBACK_BACKOFF_MS,
+            )
+            return
+          }
           await this.handleIrrecoverableAuthExpiry(session, credential, {
-            reason: `后台续期失败 (${trigger}): ${err.message}`,
+            reason: `后台续期失败且会话已过期 (${trigger}): ${err.message}`,
             upstreamCode: err.upstreamCode,
           })
         } else {
-          this.lastTransientRefreshFailAt.set(current.connectionId, Date.now())
+          this.refreshBackoffUntil.set(
+            current.connectionId,
+            Date.now() + TRANSIENT_REFRESH_BACKOFF_MS,
+          )
         }
         return
       }
@@ -1047,28 +1208,25 @@ export class QqAuthManager {
       return
     }
 
-    try {
-      await this.verifySessionAlive(session, credential, operation, {
-        silentPermission: true,
-        timeoutMs: 5000,
-      })
-    } catch (err) {
-      if (err instanceof QqApiError && err.code === 'AUTH_EXPIRED') {
-        if (session.refreshKey) {
-          try {
-            await this.refreshSession(session, operation, `background-verify-${trigger}`)
+    const aliveStatus = await this.probeSessionAliveStatus(session, credential, operation, {
+      silentPermission: true,
+      timeoutMs: 5000,
+    })
+    if (aliveStatus === 'expired') {
+      if (session.refreshKey) {
+        try {
+          await this.refreshSession(session, operation, `background-verify-${trigger}`)
+          return
+        } catch (refreshErr) {
+          if (!(refreshErr instanceof QqApiError && refreshErr.code === 'AUTH_EXPIRED')) {
             return
-          } catch (refreshErr) {
-            if (!(refreshErr instanceof QqApiError && refreshErr.code === 'AUTH_EXPIRED')) {
-              return
-            }
           }
         }
-        await this.handleIrrecoverableAuthExpiry(session, credential, {
-          reason: `后台巡检发现登录态已失效 (${trigger})`,
-          upstreamCode: err.upstreamCode,
-        })
       }
+      await this.handleIrrecoverableAuthExpiry(session, credential, {
+        reason: `后台巡检发现登录态已失效 (${trigger})`,
+        upstreamCode: 1000,
+      })
     }
   }
 
@@ -1094,8 +1252,23 @@ export class QqAuthManager {
     const session = this.sessionsByConnection.get(connectionId) || null
     try {
       if (session && this.shouldProactivelyRefresh(session)) {
-        await this.refreshSession(session, operation, 'validate-proactive')
-        return { valid: true }
+        try {
+          await this.refreshSession(session, operation, 'validate-proactive')
+          return { valid: true }
+        } catch (proactiveErr) {
+          if (!(proactiveErr instanceof QqApiError && proactiveErr.code === 'AUTH_EXPIRED')) {
+            this.refreshBackoffUntil.set(
+              connectionId,
+              Date.now() + TRANSIENT_REFRESH_BACKOFF_MS,
+            )
+            return { valid: true }
+          }
+          // Fall through to `verifySessionAlive` below to check if `musickey` itself is still valid!
+          this.refreshBackoffUntil.set(
+            connectionId,
+            Date.now() + PROACTIVE_ALIVE_FALLBACK_BACKOFF_MS,
+          )
+        }
       }
       await this.verifySessionAlive(session, credential, operation, {
         silentPermission: true,
@@ -1125,8 +1298,6 @@ export class QqAuthManager {
               reason: '启动校验发现登录及续期令牌均已过期',
               upstreamCode: refreshErr.upstreamCode,
             })
-            // Keep host connection alive momentarily if standalone relogin modal opens;
-            // `index.ts` reports expired to host if modal cannot open or user dismisses it.
             return { valid: true }
           }
         }
@@ -1177,8 +1348,9 @@ export class QqAuthManager {
         .catch(() => null)
     }
     this.sessionsByConnection.delete(connectionId)
-    this.lastTransientRefreshFailAt.delete(connectionId)
+    this.refreshBackoffUntil.delete(connectionId)
     if (session?.uin) {
+      this.refreshBackoffUntil.delete(session.uin)
       const byUin = this.sessionsByUin.get(session.uin)
       if (byUin?.connectionId === connectionId) {
         this.sessionsByUin.delete(session.uin)

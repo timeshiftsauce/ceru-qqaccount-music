@@ -475,6 +475,9 @@ function jumpToAlbum(
 }
 
 const viewportRef = ref<HTMLElement | null>(null)
+const containerWidth = ref(960)
+const isMobileLayout = computed(() => containerWidth.value > 0 && containerWidth.value <= 680)
+const isCompactMobile = computed(() => containerWidth.value > 0 && containerWidth.value <= 520)
 let savedScrollTop = 0
 let isViewportVisible = true
 let isProgrammaticScroll = false
@@ -507,9 +510,15 @@ function handleViewportScroll() {
 }
 
 onMounted(async () => {
+  if (viewportRef.value && viewportRef.value.clientWidth > 0) {
+    containerWidth.value = viewportRef.value.clientWidth
+  }
   if (typeof ResizeObserver !== 'undefined' && viewportRef.value) {
     viewportResizeObserver = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect
+      if (rect && rect.width > 0) {
+        containerWidth.value = rect.width
+      }
       const nowVisible = Boolean(rect && rect.width > 0 && rect.height > 0)
       const wasVisible = isViewportVisible
       isViewportVisible = nowVisible
@@ -547,7 +556,11 @@ onBeforeUnmount(() => {
   <div
     ref="viewportRef"
     class="am-viewport"
-    :class="{ 'am-home-bleed': !isIsolatedFrame }"
+    :class="{
+      'am-home-bleed': !isIsolatedFrame,
+      'is-mobile': isMobileLayout,
+      'is-xs': isCompactMobile,
+    }"
     :data-theme="theme"
     @scroll="handleViewportScroll"
   >
@@ -998,6 +1011,12 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   justify-content: space-between;
   gap: 14px;
+  min-width: 0;
+}
+
+.am-station-top > div:first-child {
+  flex: 1 1 0%;
+  min-width: 0;
 }
 
 .am-station-eyebrow {
@@ -1065,6 +1084,7 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  min-width: 0;
 }
 
 .am-station-meta {
@@ -1088,6 +1108,8 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
   cursor: pointer;
   transition:
     background-color 160ms ease,
@@ -1130,7 +1152,28 @@ onBeforeUnmount(() => {
 .am-shelf-right {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
+}
+
+@media (max-width: 560px) {
+  .am-station-grid,
+  .am-skeleton-grid {
+    gap: 12px;
+  }
+  .am-station-card {
+    min-height: 150px;
+    padding: 15px 15px 13px;
+  }
+  .am-station-name {
+    font-size: 17.5px;
+  }
+  .am-mosaic,
+  .am-single-art {
+    width: 56px;
+    height: 56px;
+  }
 }
 </style>

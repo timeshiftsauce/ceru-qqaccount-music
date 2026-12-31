@@ -11,6 +11,7 @@ const props = defineProps<{
   modelValue: string
   options: UiTabOption[]
   size?: 'sm' | 'md'
+  block?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -30,6 +31,9 @@ function updateThumb() {
   if (!activeBtn) return
   thumbLeft.value = activeBtn.offsetLeft
   thumbWidth.value = activeBtn.offsetWidth
+  if (el.scrollWidth > el.clientWidth + 2) {
+    activeBtn.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  }
   if (!ready.value) {
     requestAnimationFrame(() => {
       ready.value = true
@@ -38,7 +42,7 @@ function updateThumb() {
 }
 
 watch(
-  () => [props.modelValue, props.options.length],
+  () => [props.modelValue, props.options.length, props.block],
   () => {
     void nextTick(updateThumb)
   },
@@ -58,7 +62,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="trackRef" class="ui-tabs" :class="size || 'md'" role="tablist">
+  <div ref="trackRef" class="ui-tabs" :class="[size || 'md', { block }]" role="tablist">
     <div
       v-if="thumbWidth > 0"
       class="ui-tabs-thumb"
@@ -79,7 +83,7 @@ onBeforeUnmount(() => {
       :data-tab-val="opt.value"
       @click="emit('update:modelValue', opt.value)"
     >
-      <span>{{ opt.label }}</span>
+      <span class="ui-tabs-label">{{ opt.label }}</span>
       <span v-if="opt.badge !== undefined && opt.badge !== ''" class="ui-tabs-badge">
         {{ opt.badge }}
       </span>
@@ -97,6 +101,19 @@ onBeforeUnmount(() => {
   background: var(--am-tab-track);
   user-select: none;
   max-width: 100%;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.ui-tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.ui-tabs.block {
+  display: flex;
+  width: 100%;
 }
 
 .ui-tabs.sm {
@@ -143,9 +160,25 @@ onBeforeUnmount(() => {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 5px;
+  flex-shrink: 0;
   white-space: nowrap;
   transition: color 160ms ease;
+}
+
+.ui-tabs.block .ui-tabs-btn {
+  flex: 1 1 0%;
+  min-width: 0;
+  padding: 0 6px;
+  font-size: 12px;
+  gap: 3px;
+}
+
+.ui-tabs.block .ui-tabs-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .ui-tabs.sm .ui-tabs-btn {
@@ -171,5 +204,16 @@ onBeforeUnmount(() => {
   background: var(--am-muted-surface);
   color: var(--am-fg-secondary);
   font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+@media (max-width: 400px) {
+  .ui-tabs.block .ui-tabs-btn {
+    padding: 0 4px;
+    font-size: 11.5px;
+  }
+  .ui-tabs.block .ui-tabs-badge {
+    display: none;
+  }
 }
 </style>

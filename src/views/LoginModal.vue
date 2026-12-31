@@ -119,6 +119,7 @@ onMounted(() => {
 
     <div class="am-login-tabs">
       <UiTabs
+        block
         :model-value="currentChannel"
         :options="channelOptions"
         @update:model-value="handleSelectChannel"
@@ -202,6 +203,10 @@ onMounted(() => {
   align-items: center;
   gap: 14px;
   padding: 12px 14px 10px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
 }
 
 .am-relogin-reason {
@@ -220,6 +225,7 @@ onMounted(() => {
   display: flex;
   justify-content: center;
   width: 100%;
+  min-width: 0;
 }
 
 .am-qr-stage {
@@ -232,8 +238,8 @@ onMounted(() => {
 
 .am-qr-card {
   position: relative;
-  width: 196px;
-  height: 196px;
+  width: min(196px, 64vw);
+  height: min(196px, 64vw);
   padding: 12px;
   border-radius: 18px;
   background: #ffffff;

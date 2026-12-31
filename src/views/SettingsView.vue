@@ -141,6 +141,9 @@ onMounted(() => {
 .am-settings-stack {
   display: flex;
   flex-direction: column;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
 }
 
 .am-settings-card {
@@ -148,13 +151,15 @@ onMounted(() => {
   border: 1px solid var(--am-border);
   background: var(--am-surface-solid);
   padding: 4px 18px;
+  min-width: 0;
 }
 
 .am-settings-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 16px;
+  min-width: 0;
   padding: 15px 2px;
   border-bottom: 1px solid var(--am-hairline);
 }
@@ -164,6 +169,7 @@ onMounted(() => {
 }
 
 .am-settings-copy {
+  flex: 1 1 0%;
   min-width: 0;
 }
 
@@ -178,6 +184,7 @@ onMounted(() => {
   font-size: 12px;
   line-height: 1.45;
   color: var(--am-fg-secondary);
+  overflow-wrap: anywhere;
 }
 
 .am-disclaimer-card {
@@ -186,6 +193,20 @@ onMounted(() => {
   border-radius: 12px;
   border: 1px solid var(--am-hairline);
   background: var(--am-muted-surface);
+  min-width: 0;
+}
+
+@media (max-width: 560px) {
+  .am-settings-card {
+    padding: 2px 14px;
+  }
+  .am-settings-row {
+    padding: 13px 0;
+    gap: 12px;
+  }
+  .am-disclaimer-card {
+    padding: 12px 14px;
+  }
 }
 
 .am-disclaimer-title {

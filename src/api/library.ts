@@ -97,12 +97,17 @@ export class QqLibraryApi {
         )
         .catch((err) => {
           operation.signal.throwIfAborted()
-          rethrowCriticalAuthError(err)
+          if (err instanceof QqApiError && err.code === 'PERMISSION_DENIED') {
+            throw err
+          }
           favErr = err
           return null
         }),
     ])
 
+    if (!ownedResp && favErr) {
+      rethrowCriticalAuthError(favErr)
+    }
     if (!ownedResp && !favResp && (ownedErr || favErr)) {
       throw (ownedErr || favErr) as Error
     }

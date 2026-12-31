@@ -303,7 +303,10 @@ let isTransitioningStage = false
 let userScrolledDuringEnter = false
 let isProgrammaticScroll = false
 
-// Foreground + Active-Page Silent Poller State
+// Foreground + Active-Page Silent Poller & Responsive Container State
+const containerWidth = ref(960)
+const isMobileLayout = computed(() => containerWidth.value > 0 && containerWidth.value <= 680)
+const isCompactMobile = computed(() => containerWidth.value > 0 && containerWidth.value <= 520)
 const isPageVisible = ref(true)
 const isAppForeground = ref(
   typeof document === 'undefined' ? true : document.visibilityState === 'visible',
@@ -2112,9 +2115,15 @@ onMounted(async () => {
       }
     })
   }
+  if (viewportRef.value && viewportRef.value.clientWidth > 0) {
+    containerWidth.value = viewportRef.value.clientWidth
+  }
   if (typeof ResizeObserver !== 'undefined' && viewportRef.value) {
     viewportResizeObserver = new ResizeObserver((entries) => {
       const rect = entries[0]?.contentRect
+      if (rect && rect.width > 0) {
+        containerWidth.value = rect.width
+      }
       const nowVisible = Boolean(rect && rect.width > 0 && rect.height > 0)
       const wasVisible = isPageVisible.value
       isPageVisible.value = nowVisible
@@ -2170,62 +2179,106 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="viewportRef" class="am-viewport" :data-theme="theme" @scroll="handleViewportScroll">
+  <div
+    ref="viewportRef"
+    class="am-viewport"
+    :class="{ 'is-mobile': isMobileLayout, 'is-xs': isCompactMobile }"
+    :data-theme="theme"
+    @scroll="handleViewportScroll"
+  >
     <!-- Frosted Glass Sticky Header -->
     <header class="am-hub-sticky">
       <div class="am-hub-sticky-inner">
-        <div class="am-profile-chip">
-          <img
-            v-if="state.account?.avatarUrl"
-            :src="state.account.avatarUrl"
-            class="am-profile-avatar"
-            alt=""
-          />
-          <div v-else class="am-profile-avatar fallback">
-            <UserRound :size="18" />
-          </div>
-          <div class="am-profile-meta">
-            <div class="am-profile-name-row">
-              <span class="am-profile-name">
+        <div class="am-hub-top-row">
+          <div class="am-profile-chip">
+            <img
+              v-if="state.account?.avatarUrl"
+              :src="state.account.avatarUrl"
+              class="am-profile-avatar"
+              alt=""
+            />
+            <div v-else class="am-profile-avatar fallback">
+              <UserRound :size="18" />
+            </div>
+            <div class="am-profile-meta">
+              <div class="am-profile-name-row">
+                <span class="am-profile-name">
+                  {{
+                    state.signedIn
+                      ? state.account?.nickname
+                      : state.authExpired && state.authExpiredAccountName
+                        ? state.authExpiredAccountName
+                        : 'QQ音乐'
+                  }}
+                </span>
+                <span
+                  v-if="state.signedIn && state.account?.vipLevel === 'SVIP'"
+                  class="am-badge gold"
+                >
+                  SVIP
+                </span>
+                <span
+                  v-else-if="state.signedIn && state.account?.vipLevel === 'VIP'"
+                  class="am-badge accent"
+                >
+                  绿钻
+                </span>
+                <span v-else-if="state.authExpired && !state.signedIn" class="am-badge gold">
+                  登录已过期
+                </span>
+              </div>
+              <span class="am-profile-sub">
                 {{
                   state.signedIn
-                    ? state.account?.nickname
-                    : state.authExpired && state.authExpiredAccountName
-                      ? state.authExpiredAccountName
-                      : 'QQ音乐'
+                    ? `音乐号 ${state.account?.uin}`
+                    : state.authExpired
+                      ? '登录凭据已失效，请点击右侧按钮重新扫码或输入 Cookie 登录'
+                      : '右上角账号菜单登录可同步歌单与会员曲库'
                 }}
               </span>
-              <span
-                v-if="state.signedIn && state.account?.vipLevel === 'SVIP'"
-                class="am-badge gold"
-              >
-                SVIP
-              </span>
-              <span
-                v-else-if="state.signedIn && state.account?.vipLevel === 'VIP'"
-                class="am-badge accent"
-              >
-                绿钻
-              </span>
-              <span v-else-if="state.authExpired && !state.signedIn" class="am-badge gold">
-                登录已过期
-              </span>
             </div>
-            <span class="am-profile-sub">
-              {{
-                state.signedIn
-                  ? `音乐号 ${state.account?.uin}`
-                  : state.authExpired
-                    ? '登录凭据已失效，请点击右侧按钮重新扫码或输入 Cookie 登录'
-                    : '右上角账号菜单登录可同步歌单与会员曲库'
-              }}
-            </span>
+          </div>
+
+          <div class="am-hub-mobile-actions">
+            <UiButton
+              v-if="state.authExpired && !state.signedIn"
+              variant="primary"
+              size="sm"
+              pill
+              :loading="reloginBusy"
+              @click="handleOpenRelogin"
+            >
+              <span>重新登录</span>
+            </UiButton>
+
+            <button
+              v-if="state.radio?.active"
+              type="button"
+              class="am-live-radio-pill compact"
+              title="点击退出漫游并还原原队列"
+              @click="runTask(() => stopRadioAction({ restore: true }), undefined, { suppressResultToast: true })"
+            >
+              <span class="am-eq"><span /><span /><span /><span /></span>
+              <span>漫游</span>
+              <RotateCcw :size="11.5" />
+            </button>
+
+            <UiButton
+              variant="ghost"
+              size="icon"
+              :loading="busy"
+              title="刷新当前视图"
+              @click="forceRefreshCurrentView()"
+            >
+              <RefreshCw v-if="!busy" :size="14.5" />
+            </UiButton>
           </div>
         </div>
 
         <div class="am-hub-nav-right">
           <UiButton
             v-if="state.authExpired && !state.signedIn"
+            class="am-desktop-only-action"
             variant="primary"
             size="sm"
             pill
@@ -2238,7 +2291,7 @@ onBeforeUnmount(() => {
           <button
             v-if="state.radio?.active"
             type="button"
-            class="am-live-radio-pill"
+            class="am-live-radio-pill am-desktop-only-action"
             title="点击退出漫游并还原原队列"
             @click="runTask(() => stopRadioAction({ restore: true }), undefined, { suppressResultToast: true })"
           >
@@ -2248,12 +2301,15 @@ onBeforeUnmount(() => {
           </button>
 
           <UiTabs
+            class="am-hub-main-tabs"
             :model-value="currentTab"
             :options="navTabs"
+            :block="isMobileLayout"
             @update:model-value="handleTabSelect"
           />
 
           <UiButton
+            class="am-desktop-only-action"
             variant="ghost"
             size="icon"
             :loading="busy"
@@ -2601,7 +2657,7 @@ onBeforeUnmount(() => {
                 <Music2 :size="36" />
                 <h3>暂无匹配的歌单</h3>
                 <p>你可以新建一个 QQ音乐自建歌单，或通过歌单链接一键导入</p>
-                <div style="display: flex; gap: 10px; margin-top: 6px">
+                <div style="display: flex; gap: 10px; margin-top: 6px; flex-wrap: wrap; justify-content: center">
                   <UiButton variant="primary" size="md" pill @click="showCreateModal = true">
                     <Plus :size="14" />
                     <span>新建歌单</span>
@@ -3586,6 +3642,7 @@ onBeforeUnmount(() => {
                     <UiTabs
                       :model-value="reportTrackSegment"
                       :options="reportSegmentTabs"
+                      :block="isCompactMobile"
                       size="sm"
                       @update:model-value="(v) => (reportTrackSegment = v as any)"
                     />
@@ -3939,6 +3996,7 @@ onBeforeUnmount(() => {
 
 .am-hub-sticky-inner {
   width: 100%;
+  min-width: 0;
   padding: 13px 2rem;
   display: flex;
   align-items: center;
@@ -3949,8 +4007,20 @@ onBeforeUnmount(() => {
 
 @media (max-width: 780px) {
   .am-hub-sticky-inner {
-    padding: 12px 18px;
+    padding: 11px 16px;
   }
+}
+
+.am-hub-top-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.am-hub-mobile-actions {
+  display: none;
 }
 
 .am-profile-chip {
@@ -3987,6 +4057,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 7px;
+  min-width: 0;
 }
 
 .am-profile-name {
@@ -3994,18 +4065,26 @@ onBeforeUnmount(() => {
   font-weight: 670;
   letter-spacing: -0.01em;
   color: var(--am-fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .am-profile-sub {
   font-size: 11.5px;
   color: var(--am-fg-secondary);
   margin-top: 1px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .am-hub-nav-right {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
 }
 
@@ -4022,12 +4101,110 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
   cursor: pointer;
   transition: transform 140ms var(--am-spring);
 }
 
+.am-live-radio-pill.compact {
+  height: 28px;
+  padding: 0 9px;
+  gap: 4px;
+}
+
 .am-live-radio-pill:hover {
   transform: scale(1.02);
+}
+
+/* Mobile & Narrow Container Compact 2-Row Sticky Header */
+@media (max-width: 680px) {
+  .am-hub-sticky-inner {
+    padding: 8px 12px 8px;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 7px;
+  }
+  .am-hub-top-row {
+    width: 100%;
+  }
+  .am-profile-chip {
+    flex: 1 1 0%;
+    gap: 9px;
+  }
+  .am-profile-avatar {
+    width: 32px;
+    height: 32px;
+  }
+  .am-profile-name-row {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .am-profile-name {
+    font-size: 13.5px;
+  }
+  .am-profile-sub {
+    display: none;
+  }
+  .am-hub-mobile-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+  .am-desktop-only-action {
+    display: none !important;
+  }
+  .am-hub-nav-right {
+    width: 100%;
+  }
+  .am-hub-main-tabs {
+    display: flex !important;
+    width: 100%;
+  }
+}
+
+.am-viewport.is-mobile .am-hub-sticky-inner {
+  padding: 8px 12px 8px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 7px;
+}
+.am-viewport.is-mobile .am-hub-top-row {
+  width: 100%;
+}
+.am-viewport.is-mobile .am-profile-chip {
+  flex: 1 1 0%;
+  gap: 9px;
+}
+.am-viewport.is-mobile .am-profile-avatar {
+  width: 32px;
+  height: 32px;
+}
+.am-viewport.is-mobile .am-profile-name-row {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.am-viewport.is-mobile .am-profile-name {
+  font-size: 13.5px;
+}
+.am-viewport.is-mobile .am-profile-sub {
+  display: none;
+}
+.am-viewport.is-mobile .am-hub-mobile-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.am-viewport.is-mobile .am-desktop-only-action {
+  display: none !important;
+}
+.am-viewport.is-mobile .am-hub-nav-right {
+  width: 100%;
+}
+.am-viewport.is-mobile .am-hub-main-tabs {
+  display: flex !important;
+  width: 100%;
 }
 
 .am-tab-body {
@@ -4038,13 +4215,24 @@ onBeforeUnmount(() => {
   overflow-x: clip;
 }
 
+@media (max-width: 680px) {
+  .am-tab-body {
+    padding-top: 12px;
+  }
+}
+
+.am-viewport.is-mobile .am-tab-body {
+  padding-top: 12px;
+}
+
 /* Tab 1: My Library Toolbar */
 .am-library-toolbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 14px;
-  margin-bottom: 20px;
+  margin-bottom: 18px;
+  min-width: 0;
   flex-wrap: wrap;
 }
 
@@ -4052,6 +4240,14 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.am-filter-pills::-webkit-scrollbar {
+  display: none;
 }
 
 .am-pill {
@@ -4064,6 +4260,8 @@ onBeforeUnmount(() => {
   font: inherit;
   font-size: 12.5px;
   font-weight: 560;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition:
     background-color 160ms var(--am-spring),
@@ -4085,12 +4283,49 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
   flex-wrap: wrap;
 }
 
+@media (max-width: 680px) {
+  .am-library-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+    margin-bottom: 12px;
+  }
+  .am-library-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+    width: 100%;
+  }
+  .am-library-actions > * {
+    width: 100%;
+    min-width: 0;
+  }
+}
+
+.am-viewport.is-mobile .am-library-toolbar {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.am-viewport.is-mobile .am-library-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  width: 100%;
+}
+.am-viewport.is-mobile .am-library-actions > * {
+  width: 100%;
+  min-width: 0;
+}
+
 .am-empty-box {
-  margin-top: 28px;
-  padding: 52px 24px;
+  margin-top: 24px;
+  padding: 48px 24px;
   border-radius: 18px;
   border: 1px dashed var(--am-border-strong);
   background: var(--am-surface);
@@ -4100,6 +4335,14 @@ onBeforeUnmount(() => {
   text-align: center;
   gap: 10px;
   color: var(--am-fg-secondary);
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .am-empty-box {
+    margin-top: 14px;
+    padding: 32px 16px;
+  }
 }
 
 .am-empty-box h3 {
@@ -4123,6 +4366,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   margin-bottom: 18px;
+  min-width: 0;
 }
 
 .am-spotlight-capsule {
@@ -4131,6 +4375,7 @@ onBeforeUnmount(() => {
   align-items: center;
   width: 100%;
   max-width: 520px;
+  min-width: 0;
   height: 40px;
   padding: 0 6px 0 13px;
   border-radius: 12px;
@@ -4140,6 +4385,12 @@ onBeforeUnmount(() => {
     background-color 180ms var(--am-spring),
     border-color 180ms var(--am-spring),
     box-shadow 180ms var(--am-spring);
+}
+
+@media (max-width: 680px) {
+  .am-spotlight-capsule {
+    max-width: 100%;
+  }
 }
 
 .am-spotlight-capsule:focus-within {
@@ -4180,6 +4431,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   cursor: pointer;
   margin-right: 4px;
   transition:
@@ -4223,6 +4475,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  min-width: 0;
+  flex-wrap: wrap;
 }
 
 .am-text-btn {
@@ -4235,6 +4489,7 @@ onBeforeUnmount(() => {
   cursor: pointer;
   padding: 4px 6px;
   border-radius: 6px;
+  white-space: nowrap;
 }
 
 .am-text-btn:hover {
@@ -4246,11 +4501,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   padding: 14px 18px;
   border-radius: 16px;
   border: 1px solid var(--am-border);
   background: var(--am-surface);
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
 }
 
@@ -4259,6 +4516,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 14px;
   min-width: 0;
+  flex: 1 1 200px;
 }
 
 .am-nowplaying-art {
@@ -4280,6 +4538,7 @@ onBeforeUnmount(() => {
 
 .am-nowplaying-meta {
   min-width: 0;
+  flex: 1 1 0%;
 }
 
 .am-nowplaying-eyebrow {
@@ -4317,19 +4576,41 @@ onBeforeUnmount(() => {
   flex-wrap: wrap;
 }
 
+@media (max-width: 640px) {
+  .am-nowplaying-card {
+    padding: 12px 13px;
+    gap: 10px;
+  }
+  .am-nowplaying-art {
+    width: 46px;
+    height: 46px;
+  }
+  .am-nowplaying-actions {
+    width: 100%;
+  }
+  .am-nowplaying-actions > * {
+    flex: 1 1 0%;
+    min-width: 0;
+  }
+}
+
 /* ============================================================================
    Tab 2 Level-2 & Level-3: Clean Apple Music Editorial Artist / Album Page
    ============================================================================ */
 .am-detail-page {
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .am-breadcrumb-bar {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-bottom: 14px;
+  margin-bottom: 12px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .am-back-pill {
@@ -4345,11 +4626,23 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-width: 0;
+  max-width: 100%;
   cursor: pointer;
   transition:
     background-color 160ms ease,
     border-color 160ms ease,
     transform 130ms var(--am-spring);
+}
+
+.am-back-pill svg {
+  flex-shrink: 0;
+}
+
+.am-back-pill span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .am-back-pill:hover {
@@ -4370,6 +4663,8 @@ onBeforeUnmount(() => {
   color: var(--am-fg-secondary);
   font: inherit;
   font-size: 12.2px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -4382,12 +4677,14 @@ onBeforeUnmount(() => {
   position: relative;
   display: flex;
   align-items: center;
-  gap: 28px;
+  gap: 26px;
   padding: 22px 24px;
   border-radius: 20px;
   overflow: hidden;
   background: var(--am-surface);
   border: 1px solid var(--am-hairline);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .am-editorial-glow {
@@ -4401,19 +4698,11 @@ onBeforeUnmount(() => {
   z-index: 0;
 }
 
-@media (max-width: 640px) {
-  .am-editorial-hero {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 18px;
-  }
-}
-
 .am-editorial-art {
   position: relative;
   z-index: 1;
-  width: 152px;
-  height: 152px;
+  width: 148px;
+  height: 148px;
   object-fit: cover;
   flex-shrink: 0;
   box-shadow: var(--am-cover-shadow-hover);
@@ -4432,6 +4721,7 @@ onBeforeUnmount(() => {
   z-index: 1;
   flex: 1;
   min-width: 0;
+  max-width: 100%;
 }
 
 .am-editorial-eyebrow {
@@ -4443,11 +4733,13 @@ onBeforeUnmount(() => {
 
 .am-editorial-title {
   margin: 5px 0 7px;
-  font-size: 30px;
+  font-size: 28px;
   font-weight: 780;
   letter-spacing: -0.028em;
   color: var(--am-fg);
   line-height: 1.18;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .am-editorial-meta {
@@ -4484,6 +4776,7 @@ onBeforeUnmount(() => {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  overflow-wrap: anywhere;
   cursor: pointer;
 }
 
@@ -4496,13 +4789,81 @@ onBeforeUnmount(() => {
   margin-top: 16px;
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
-.am-album-tracklist {
-  margin-top: 20px;
+@media (max-width: 640px) {
+  .am-editorial-hero {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 12px;
+    padding: 16px 14px;
+    border-radius: 16px;
+  }
+  .am-editorial-art {
+    width: 108px;
+    height: 108px;
+  }
+  .am-editorial-copy {
+    width: 100%;
+  }
+  .am-editorial-title {
+    font-size: 20px;
+    margin: 4px 0 5px;
+  }
+  .am-editorial-meta {
+    justify-content: center;
+    font-size: 12px;
+  }
+  .am-editorial-actions {
+    margin-top: 12px;
+    justify-content: center;
+    width: 100%;
+  }
+  .am-editorial-actions > * {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+}
+
+.am-viewport.is-mobile .am-editorial-hero {
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 12px;
+  padding: 16px 14px;
+  border-radius: 16px;
+}
+.am-viewport.is-mobile .am-editorial-art {
+  width: 108px;
+  height: 108px;
+}
+.am-viewport.is-mobile .am-editorial-copy {
+  width: 100%;
+}
+.am-viewport.is-mobile .am-editorial-title {
+  font-size: 20px;
+  margin: 4px 0 5px;
+}
+.am-viewport.is-mobile .am-editorial-meta {
+  justify-content: center;
+  font-size: 12px;
+}
+.am-viewport.is-mobile .am-editorial-actions {
+  margin-top: 12px;
+  justify-content: center;
+  width: 100%;
+}
+
+.am-album-tracklist,
+.am-track-list {
+  margin-top: 16px;
   display: flex;
   flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
 }
 
 /* Circular Artist Portrait Shelf */
@@ -4521,6 +4882,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   text-align: center;
+  min-width: 0;
   cursor: pointer;
   color: var(--am-fg);
   font: inherit;
@@ -4549,19 +4911,58 @@ onBeforeUnmount(() => {
 }
 
 .am-artist-cname {
+  width: 100%;
   font-size: 13.5px;
   font-weight: 620;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .am-artist-csub {
+  width: 100%;
   margin-top: 2px;
   font-size: 11.5px;
   color: var(--am-fg-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 560px) {
+  .am-artist-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px 6px;
+  }
+  .am-artist-circle-card {
+    padding: 8px 4px;
+  }
+  .am-artist-circle-card img {
+    width: 72px;
+    height: 72px;
+    margin-bottom: 7px;
+  }
+  .am-artist-cname {
+    font-size: 12.5px;
+  }
+  .am-artist-csub {
+    font-size: 11px;
+  }
+}
+
+.am-viewport.is-xs .am-artist-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 6px;
+}
+.am-viewport.is-xs .am-artist-circle-card img {
+  width: 72px;
+  height: 72px;
 }
 
 /* Tab 3: Settings Grouped Card */
 .am-settings-panel {
   max-width: 780px;
+  min-width: 0;
   border-radius: 16px;
   border: 1px solid var(--am-border);
   background: var(--am-surface);
@@ -4572,9 +4973,15 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 20px;
+  gap: 14px;
+  min-width: 0;
   padding: 16px 2px;
   border-bottom: 1px solid var(--am-hairline);
+}
+
+.am-setting-row > div:first-child {
+  flex: 1 1 0%;
+  min-width: 0;
 }
 
 .am-setting-row.last {
@@ -4592,15 +4999,30 @@ onBeforeUnmount(() => {
   font-size: 12px;
   line-height: 1.45;
   color: var(--am-fg-secondary);
+  overflow-wrap: anywhere;
 }
 
 .am-hub-disclaimer {
   max-width: 780px;
+  min-width: 0;
   margin-top: 14px;
   padding: 14px 18px;
   border-radius: 14px;
   border: 1px solid var(--am-border);
   background: var(--am-muted-surface);
+}
+
+@media (max-width: 640px) {
+  .am-settings-panel {
+    padding: 2px 14px;
+  }
+  .am-setting-row {
+    padding: 13px 0;
+    gap: 12px;
+  }
+  .am-hub-disclaimer {
+    padding: 12px 14px;
+  }
 }
 
 .am-hub-disclaimer-title {
@@ -4634,11 +5056,17 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
+  min-width: 0;
   padding: 12px 14px;
   border-radius: 12px;
   background: var(--am-muted-surface);
   cursor: pointer;
+}
+
+.am-modal-option-row > div:first-child {
+  flex: 1 1 0%;
+  min-width: 0;
 }
 
 .am-push-studio {
@@ -4646,15 +5074,7 @@ onBeforeUnmount(() => {
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   gap: 12px;
   align-items: stretch;
-}
-
-@media (max-width: 580px) {
-  .am-push-studio {
-    grid-template-columns: minmax(0, 1fr);
-  }
-  .am-push-arrow {
-    display: none;
-  }
+  min-width: 0;
 }
 
 .am-push-col {
@@ -4681,6 +5101,7 @@ onBeforeUnmount(() => {
 .am-pick-list {
   height: 220px;
   overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
   border-radius: 11px;
   border: 1px solid var(--am-border);
   background: var(--am-input-bg);
@@ -4688,6 +5109,19 @@ onBeforeUnmount(() => {
   display: flex;
   flex-direction: column;
   gap: 3px;
+}
+
+@media (max-width: 580px) {
+  .am-push-studio {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+  .am-push-arrow {
+    display: none;
+  }
+  .am-pick-list {
+    height: 148px;
+  }
 }
 
 .am-pick-item {
@@ -4753,7 +5187,7 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 14px;
   flex-wrap: wrap;
   min-width: 0;
   max-width: 100%;
@@ -4768,7 +5202,7 @@ onBeforeUnmount(() => {
   align-items: flex-start;
   gap: 11px;
   min-width: 0;
-  flex: 1 1 240px;
+  flex: 1 1 200px;
 }
 
 .am-scrobble-dot {
@@ -4790,6 +5224,7 @@ onBeforeUnmount(() => {
 
 .am-scrobble-copy {
   min-width: 0;
+  flex: 1 1 0%;
 }
 
 .am-scrobble-title {
@@ -4803,6 +5238,7 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   line-height: 1.45;
   color: var(--am-fg-secondary);
+  overflow-wrap: anywhere;
 }
 
 .am-scrobble-right {
@@ -4810,6 +5246,13 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   flex-shrink: 0;
+}
+
+@media (max-width: 560px) {
+  .am-scrobble-strip {
+    padding: 11px 13px;
+    gap: 10px;
+  }
 }
 
 .am-replay-bento {
@@ -4825,6 +5268,10 @@ onBeforeUnmount(() => {
   .am-replay-bento {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+.am-viewport.is-mobile .am-replay-bento {
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .am-replay-card {
@@ -4877,6 +5324,7 @@ onBeforeUnmount(() => {
   font-size: 11.5px;
   line-height: 1.4;
   color: var(--am-fg-muted);
+  overflow-wrap: anywhere;
 }
 
 .am-replay-chart-card {
@@ -4921,6 +5369,15 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+@media (max-width: 560px) {
+  .am-replay-chart-card {
+    padding: 12px 12px 11px;
+  }
+  .am-replay-bars {
+    gap: 4px;
+  }
+}
+
 .am-replay-bar-col {
   display: flex;
   flex-direction: column;
@@ -4930,9 +5387,10 @@ onBeforeUnmount(() => {
 }
 
 .am-replay-bar-num {
-  font-size: 10.5px;
+  font-size: 10px;
   font-weight: 560;
   color: var(--am-fg-secondary);
+  white-space: nowrap;
 }
 
 .am-replay-bar-track {
@@ -4954,7 +5412,7 @@ onBeforeUnmount(() => {
 }
 
 .am-replay-bar-label {
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--am-fg-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -4972,6 +5430,10 @@ onBeforeUnmount(() => {
   .am-profile-cards-grid {
     grid-template-columns: 1fr;
   }
+}
+
+.am-viewport.is-xs .am-profile-cards-grid {
+  grid-template-columns: 1fr;
 }
 
 .am-profile-archive-card {
@@ -5043,7 +5505,8 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
   flex-wrap: wrap;
 }
 
@@ -5079,9 +5542,11 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 10px;
+  min-width: 0;
   flex-wrap: wrap;
-  margin-bottom: 12px;
+  margin-top: 14px;
+  margin-bottom: 10px;
 }
 
 .am-playlist-filter-box {
@@ -5089,14 +5554,20 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex: 1;
-  min-width: 210px;
-  max-width: 340px;
+  flex: 1 1 180px;
+  min-width: 0;
+  max-width: 360px;
   padding: 6px 11px;
   border-radius: 10px;
   border: 1px solid var(--am-border);
   background: var(--am-surface-solid);
   transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+
+@media (max-width: 560px) {
+  .am-playlist-filter-box {
+    max-width: 100%;
+  }
 }
 
 .am-playlist-filter-box:focus-within {
@@ -5134,6 +5605,7 @@ onBeforeUnmount(() => {
   border: 0;
   background: var(--am-surface-hover);
   color: var(--am-fg-secondary);
+  flex-shrink: 0;
   cursor: pointer;
 }
 
@@ -5151,6 +5623,16 @@ onBeforeUnmount(() => {
   gap: 7px;
   font-size: 12.2px;
   color: var(--am-fg-secondary);
+}
+
+.am-empty-inline {
+  margin-top: 14px;
+  padding: 26px 14px;
+  border-radius: 14px;
+  background: var(--am-muted-surface);
+  text-align: center;
+  font-size: 12.8px;
+  color: var(--am-fg-muted);
 }
 
 .am-spin {
@@ -5174,6 +5656,8 @@ onBeforeUnmount(() => {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
   color: var(--am-fg-secondary);
   background: var(--am-surface-hover);
 }

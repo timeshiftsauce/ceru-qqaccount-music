@@ -266,4 +266,31 @@ function formatDuration(ms: number): string {
   flex-shrink: 0;
   padding-left: 4px;
 }
+
+@media (hover: none), (pointer: coarse), (max-width: 680px) {
+  .am-track-more {
+    opacity: 0.86;
+    width: 32px;
+    height: 32px;
+  }
+}
+
+@media (max-width: 520px) {
+  .am-track-row {
+    gap: 9px;
+    padding: 6px 6px;
+  }
+  .am-track-row::after {
+    left: 55px;
+    right: 6px;
+  }
+  .am-track-thumb {
+    width: 40px;
+    height: 40px;
+  }
+  .am-track-time {
+    font-size: 11.5px;
+    padding-left: 0;
+  }
+}
 </style>

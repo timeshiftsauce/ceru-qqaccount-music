@@ -701,11 +701,21 @@ export class QqListeningService {
       if (
         item.status === 'rejected' &&
         item.reason instanceof QqApiError &&
-        (item.reason.code === 'AUTH_EXPIRED' ||
-          item.reason.code === 'AUTH_REQUIRED' ||
-          item.reason.code === 'PERMISSION_DENIED')
+        item.reason.code === 'PERMISSION_DENIED'
       ) {
         throw item.reason
+      }
+    }
+    const coreAuthFulfilled = [powerRes, recentRes, homeRes].some((r) => r.status === 'fulfilled')
+    if (!coreAuthFulfilled) {
+      for (const item of settled) {
+        if (
+          item.status === 'rejected' &&
+          item.reason instanceof QqApiError &&
+          (item.reason.code === 'AUTH_EXPIRED' || item.reason.code === 'AUTH_REQUIRED')
+        ) {
+          throw item.reason
+        }
       }
     }
     const rejectedCount = settled.filter((r) => r.status === 'rejected').length
@@ -716,7 +726,7 @@ export class QqListeningService {
         : new QqApiError('NETWORK_ERROR', '获取 QQ音乐听歌报告失败，请稍后重试')
     }
     if (rejectedCount > 0) {
-      this.client.log('warn', '[listening] QQ音乐听歌报告部分子接口请求失败', {
+      this.client.log('warn', '[listening] QQ音乐听歌报告部分子接口请求失败，已自动降级可用数据', {
         uin: cleanUin,
         rejectedCount,
       })

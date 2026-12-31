@@ -307,4 +307,28 @@ function handleSelect(item: UiContextMenuItem) {
   opacity: 0;
   transform: scale(0.95) translateY(-3px);
 }
+
+@media (max-width: 560px) {
+  .ui-ctx-backdrop {
+    background: var(--am-backdrop);
+  }
+  .ui-ctx-panel {
+    left: 12px !important;
+    right: 12px !important;
+    top: auto !important;
+    bottom: calc(12px + env(safe-area-inset-bottom, 0px)) !important;
+    min-width: 0;
+    max-width: none;
+    width: auto;
+    max-height: min(74vh, 74dvh);
+    overflow-y: auto;
+    padding: 8px;
+    border-radius: 16px;
+    transform-origin: bottom center;
+  }
+  .ui-ctx-item {
+    padding: 10px 10px;
+    font-size: 13.5px;
+  }
+}
 </style>
